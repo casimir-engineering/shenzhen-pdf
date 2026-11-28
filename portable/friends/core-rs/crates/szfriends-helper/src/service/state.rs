@@ -45,6 +45,9 @@ impl State {
         if switched_off(ENV_TEST_AES_LANES) {
             session_capabilities &= !szfriends_core::wire::consts::CAPABILITY_AES_LANES;
         }
+        if switched_off(ENV_TEST_AES_SESSION) {
+            session_capabilities &= !szfriends_core::wire::consts::CAPABILITY_AES_SESSION;
+        }
         if switched_off(ENV_TEST_COMPRESSED_PARTS) {
             use szfriends_core::wire::consts::{CAPABILITY_COMPRESSED_PARTS, CAPABILITY_LZ4_PARTS};
             session_capabilities &= !(CAPABILITY_COMPRESSED_PARTS | CAPABILITY_LZ4_PARTS);
@@ -81,11 +84,22 @@ impl State {
                 HashMap::new()
             },
             route_silence: test_home.then(|| std::env::var_os(ENV_TEST_ROUTE_SILENCE).map(Into::into)).flatten(),
+            route_buffers: if test_home {
+                route_rates(&std::env::var(ENV_TEST_ROUTE_BUFFERS).unwrap_or_default())
+            } else {
+                HashMap::new()
+            },
+            route_delays: if test_home {
+                route_rates(&std::env::var(ENV_TEST_ROUTE_DELAYS).unwrap_or_default())
+            } else {
+                HashMap::new()
+            },
             devices,
             again: again::AgainArea::default(),
             pulls: pulls::PullArea::default(),
             notify,
             dirty: false,
+            views_at: None,
             stopped: None,
         }
     }

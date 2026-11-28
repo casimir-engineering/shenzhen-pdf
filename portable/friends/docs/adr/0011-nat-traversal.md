@@ -48,17 +48,14 @@ number: `shouldStartAttempt` and `decisionForCompletedRoute` in `SZFriendsRouteR
 instead of Bluetooth's (`DialDelayForRoute`). Within the Internet class the first path to go live carries the
 session; a later direct path of the same class does not replace it, but any direct path replaces the relay.
 
-**Peer-to-peer Wi-Fi keeps the device online.** A transfer never costs a device its Internet connection without its
-person's word, a computer's above all (a phone has cellular, but its Wi-Fi Internet is kept too). The one exception is
-ADR 0019's Wi-Fi Direct boost: a device may leave its Wi-Fi network for a direct link after its person said Go faster on
-that device, for that transfer, and it rejoins the network by itself when the transfer ends. Peer-to-peer Wi-Fi is dialed only
-where the platform keeps its Wi-Fi network connection up beside the direct link: one check per helper,
-`p2p_wifi_usable` (`szfriends-core::nearby::p2p_wifi`) and `SZFriendsPeerToPeerWiFiUsable`, which the racers apply
-before dialing. Apple's AWDL qualifies and is the only implementation. A future Wi-Fi Direct route qualifies only
-where the hardware reports station and P2P at once (Windows: the WiFiDirect APIs on a driver with that concurrency;
-Linux: `iw list` combinations allowing managed plus P2P-client or P2P-GO; Android: `WifiP2pManager` with documented
-STA + P2P concurrency), never a hotspot or anything that drops the station link. Unsure means skip: the racer moves
-on to the next route in the order above.
+**Direct Wi-Fi only off Wi-Fi** (amended by [ADR 0022](0022-direct-wifi-only-off-wifi.md), the owner's rule,
+2026-11-27; it replaces "peer-to-peer Wi-Fi keeps the device online"). Peer-to-peer Wi-Fi and ADR 0019's Wi-Fi Direct
+boost are used only when neither device is on a Wi-Fi network, or the one that is is a phone running Shenzhen 3D that
+stays online over mobile data. Keeping the Wi-Fi network connection up beside the direct link no longer qualifies a
+route: that is the shared radio the rule avoids. Each side tells the other in its handshake (capability bit 6) and in
+BOOST's Abilities (bit 4); one check per helper, `p2p_wifi_usable` and `direct_wifi_allowed`
+(`szfriends-core::nearby::p2p_wifi`), the Mac helper's AWDL policy (`+PeerToPeer`) and its session check (`+Sessions`).
+Unsure means skip: the racer moves on to the next route in the order above.
 
 **The direct phase, on the helper's own timer.** The timer starts on each side when both descriptions are
 applied: on the offerer when it applies the authenticated answer, on the answerer when it sends its answer. The
@@ -179,6 +176,47 @@ The rules are `SZFriendsOnlineMayOfferHostCandidate` and the helpers beside it i
 proxy, STUN and checks leave through it, so the server-reflexive address is the proxy's exit; when the proxy drops
 UDP, the attempt falls to the relay, which is UDP too. Revisited with M0 data.
 
+**Revised 2026-11-27 (owner: "p2p should work even when in vpn"): a friend's direct connection goes around a VPN on
+a Mac.** Measured on the owner's devices: the Mac behind Hiddify (sing-box TUN, utun6) and the phone behind a
+non-bypassable AmneziaWG tunnel exiting at a Linux server never formed a direct pair, though both NATs classified
+EndpointIndependent. Two causes, both fixed:
+
+- *The conntrack clash.* A WireGuard exit (like OpenWrt and most Linux routers) maps with MASQUERADE: port-preserving
+  while nothing clashes. The Mac's checks reached the exit before the phone had sent anything to the Mac, left an
+  unreplied conntrack entry there, and the phone's own packets to the Mac then left from another public port (a
+  clash with that entry; seen on the exit's interface: STUN mapping :52939, packets to the Mac from :6338). The
+  address the phone had learnt from STUN never worked, the Mac's router filters by address and port, and both sides
+  timed out. libjuice now sends *openers* (ADR 0009 § local changes, `ext/libjuice/VENDORED.md`): before its first
+  check to a peer address, Binding indications with TTL 2 to 4, which open this side's own NATs toward the peer and
+  expire before the peer's; and the controlled agent (the answerer) sends only openers until it hears from the peer
+  or 1.5 s pass. The controlling agent's checks then find every NAT on both sides already open. Measured: the
+  direct pair formed in 4.0 s from the answerer's start, the phone running the old stack.
+- *The tunnel itself.* While a tunnel holds the Mac's IPv4 route toward the Internet, a friend's direct connection
+  (`SZFriendsOnlinePurposeFriend`, kind Direct: friends and one's own devices) keeps its socket on the physical
+  interface beneath it (`IP_BOUND_IF`/`IPV6_BOUND_IF` through libjuice's `%<interface>` bind address), the one with
+  a scoped default route of its own (`SZFriendsOnlineInterfaceAroundTunnel`), and offers that interface's host
+  addresses. STUN then learns the network's own public address, and the path avoids the proxy's extra hop and UDP
+  handling. A VPN that forbids it (includeAllNetworks) drops those packets, so a direct connection kept on the
+  interface that never connects makes the next one on that network follow the default route through the VPN's exit
+  instead; which of the two connected is remembered per network (the interface, its IPv4 subnet and the tunnel holding
+  the route), and a remembered choice changes only after it failed twice in a row (not measured: the owner's VPNs
+  allow it).
+
+*The privacy trade-off, accepted by the owner for this purpose only:* while the socket is kept on the physical
+interface, these learn the network's own public address, which the tunnel would have hidden:
+- the friend (or the person's own device) on the other end, which also learns the Mac's addresses on that interface
+  (the candidates travel only in the Noise-authenticated signalling);
+- the Friends host, whose STUN server sees the binding requests come from that address: STUN stays on the kept
+  socket because the address it reflects is what lets the two sides punch through (decided 2026-11-28; the owner may
+  reverse it);
+- the local network and the ISP, which see the UDP flow between the two public addresses instead of only traffic
+  to the VPN.
+Nobody else: no other server is asked. Only a stored friend or one of the person's own devices gets this. An Add by
+ID first contact (`SZFriendsOnlinePurposeFirstContact`: a holder let in by a request token, or a dial that still
+presents one because the acceptance has not reached the other side), download links, the relay, the probe handover
+connection, port mapping and the TCP path still follow the default route as above. Phones cannot go around their VPN
+(Android's non-bypassable tunnels), and need not: the openers alone let the other side's checks in.
+
 **Keepalive.** No extra UDP keepalive: while a connection is up, libjuice's consent checks every 4 to 6 s on the
 selected pair keep its NAT mappings alive (median NAT UDP timeouts are 35 to 65 s), beside its STUN keepalive
 every 15 s. The TCP path sets TCP keepalive after 60 s idle, probes every 10 s, 3 probes (provisional). Port
@@ -206,8 +244,11 @@ or name.
 - **Probing inside libjuice:** one socket per agent and 30 remote candidates cannot hold hundreds of ports.
 - **Probing when both sides are hard:** about 0.0003 at 1,024 probes each, 0.06 at 16,384 each.
 - **Binding to the physical interface to bypass a VPN** (`IP_BOUND_IF` picked en0's addresses in the spike): would
-  send traffic around a tunnel the person chose, and in the mainland the tunnel may be the only working path. Not
-  now; the M0 numbers may reopen it with the owner.
+  send traffic around a tunnel the person chose, and in the mainland the tunnel may be the only working path.
+  Reopened by the owner on 2026-11-27 and adopted for friends' direct connections only (§ VPN and tunnels, Revised).
+  Gathering on both paths at once was tried first: libjuice has one socket per agent, and macOS ignores
+  `IP_PKTINFO`'s interface on a socket a TUN proxy's routes hold (the proxy saw every packet), so one connection takes
+  one path.
 - **Public STUN servers beside the host's:** often unreachable from mainland China, and a second party learning
   who connects.
 

@@ -11,7 +11,7 @@ use szfriends_wire::stream::Preamble;
 use szfriends_wire::{HandshakePayload, NoiseCipher, Pattern, RouteMethod};
 use zeroize::Zeroizing;
 
-use super::channel::{Role, SecureChannel, State, Transmit};
+use super::channel::{LinkWrite, Role, SecureChannel, State};
 use super::SessionError;
 
 /// What the full path of IK message 1 costs a responder: two X25519 operations and one certificate check.
@@ -92,7 +92,7 @@ impl SecureChannel {
         if !self.is_initiator() {
             self.responder_replied = true; // from here a refusal no longer hides behind the refusal deadline
         }
-        self.transmit.push_back(Transmit { bytes, counted: false });
+        self.transmit.push_back((LinkWrite::Bytes(bytes), false));
     }
 
     fn finish_handshake(&mut self, now: Duration) {
@@ -102,7 +102,12 @@ impl SecureChannel {
         };
         self.handshake_hash = handshake.handshake_hash();
         match handshake.into_transport() {
-            Ok(transport) => self.transport = Some(transport),
+            Ok(mut transport) => {
+                if self.aes_session() {
+                    transport.aes_from_second_message();
+                }
+                self.transport = Some(transport);
+            }
             Err(_) => {
                 self.fail(SessionError::HandshakeFailed, now);
                 return;
@@ -397,6 +402,8 @@ impl SecureChannel {
         match payload.minor_range.and_then(|range| negotiate_minor(local, range)) {
             Some(minor) => {
                 self.negotiated_minor = minor;
+                // FRIENDS-PROTOCOL-1: remove after 2027-06-30. A peer without bit 8 (Friends protocol 1) still gets a
+                // session.
                 self.remote_capabilities = payload.capabilities;
                 true
             }

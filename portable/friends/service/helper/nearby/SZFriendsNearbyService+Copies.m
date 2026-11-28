@@ -14,6 +14,7 @@
 #import "service/sync/SZFriendsAgain.h"
 #import "service/sync/SZFriendsSync.h"
 #import "service/transfer/SZFriendsBlockFlow.h"
+#import "service/transfer/SZFriendsTransferBlocks.h"
 
 // 48 KiB parts, as the copies by offset; 8 MiB sent and not yet in a HAVE.
 static const NSUInteger SZFriendsCopyPartBytes = 48 * 1024;
@@ -38,6 +39,10 @@ static const NSUInteger SZFriendsCopyTreesKept = 16;
 @property(nonatomic, copy) NSData *root;
 @property(nonatomic) uint64_t size;
 @property(nonatomic) double lastActivity; // monotonic seconds: last ask or HAVE
+// For helper.log: when the serve began, what it sent, how often it was asked, the last progress line.
+@property(nonatomic) double startedAt, loggedAt;
+@property(nonatomic) uint64_t bytesSent, loggedBytes;
+@property(nonatomic) NSUInteger asks;
 @end
 
 @implementation SZFriendsCopyServe
@@ -62,6 +67,22 @@ static double SZFriendsCopyNow(void) {
 }
 
 @implementation SZFriendsNearbyService (Copies)
+
+// One line for helper.log about a copy served by blocks: who, how long, what went and what came back.
+- (void)logServe:(SZFriendsCopyServe *)served transfer:(NSString *)transferID link:(SZFriendsPeerLink *)link
+            what:(NSString *)what {
+    double now = SZFriendsCopyNow(), seconds = MAX(now - served.startedAt, 0.001);
+    double since = MAX(now - served.loggedAt, 0.001);
+    SZFriendsHelperLog(@"copy %@ to %@ (%@) %@ after %.1f s: %.1f MB sent (%.2f MB/s, %.2f MB/s lately), %.1f MB "
+                       @"acknowledged of %.1f MB, %lu asks, %lu frames queued",
+                       [transferID substringToIndex:MIN((NSUInteger)8, transferID.length)],
+                       served.sync ? @"own device" : @"friend", SZFriendsTraceRouteName(link.raceRoute), what,
+                       seconds, served.bytesSent / 1e6, served.bytesSent / 1e6 / seconds,
+                       (served.bytesSent - served.loggedBytes) / 1e6 / since, served.serve.acknowledgedBytes / 1e6,
+                       served.size / 1e6, (unsigned long)served.asks, (unsigned long)link.channel.queuedBulkFrames);
+    served.loggedAt = now;
+    served.loggedBytes = served.bytesSent;
+}
 
 - (BOOL)serveCopyOnLink:(SZFriendsPeerLink *)link
                transfer:(NSString *)transferID
@@ -88,6 +109,7 @@ static double SZFriendsCopyNow(void) {
         close(fd);
         if (![existing.serve want:ranges]) return NO;
         existing.lastActivity = SZFriendsCopyNow();
+        existing.asks++;
         [self sendFollowOf:existing transfer:transferID onLink:link];
         [self pumpCopiesOnLink:link];
         return YES;
@@ -125,6 +147,9 @@ static double SZFriendsCopyNow(void) {
     served.root = tree[1];
     served.size = size;
     served.lastActivity = SZFriendsCopyNow();
+    served.startedAt = served.loggedAt = served.lastActivity;
+    served.asks = 1;
+    [self logServe:served transfer:transferID link:link what:@"starts"];
     if (link.servedCopies == nil) link.servedCopies = [NSMutableDictionary dictionary];
     link.servedCopies[transferID] = served;
     [self sendFollowOf:served transfer:transferID onLink:link];
@@ -200,14 +225,19 @@ static double SZFriendsCopyNow(void) {
         BOOL done = serve.idle && !serve.awaitingHave && now - served.lastActivity >= SZFriendsCopyIdleEnd;
         BOOL stuck = serve.awaitingHave && now - served.lastActivity >= SZFriendsCopyHaveWait;
         if (done || stuck) {
+            [self logServe:served transfer:transferID link:link
+                      what:done ? @"ends, nothing more asked" : @"ends, no HAVE came"];
             [self endServe:transferID onLink:link];
             [self changed];
             continue;
         }
+        if (now - served.loggedAt >= 2) [self logServe:served transfer:transferID link:link what:@"runs"];
         while (link.channel.queuedBulkFrames < SZFriendsCopyBulkDepth) {
+            NSUInteger partLength = serve.nextPartLength;
             SZFriendsFrame *part = [serve nextPart];
             if (part != nil) {
                 if (![link.channel sendFrame:part]) return;
+                served.bytesSent += partLength;
                 continue;
             }
             uint32_t block = 0;
@@ -229,6 +259,32 @@ static double SZFriendsCopyNow(void) {
 }
 
 - (BOOL)link:(SZFriendsPeerLink *)link receivedCopyFrame:(SZFriendsFrame *)frame {
+    BOOL handled = [self link:link receivedCopyOrPullFrame:frame];
+    if (handled && frame.type == SZFriendsFrameTypePart) [self link:link acknowledgePiecesOfPart:frame];
+    return handled;
+}
+
+// On Bluetooth the pieces a copy's or a pull's PART completes go back at once in a HAVE's Pieces (ADR 0018 § 3), as a
+// friend's transfer's do: the computer serving it paces its radio by them. Without them an Android phone's Bluetooth
+// stack took four times what its radio carried, and its messages waited seconds behind that file data. Whole blocks
+// still come in the Ranges of the HAVEs the copy sends; the serving side needs nothing else from these. A block's
+// parts come in order on one session, so a piece is whole when a part reaches its end.
+- (void)link:(SZFriendsPeerLink *)link acknowledgePiecesOfPart:(SZFriendsFrame *)frame {
+    if (link.raceRoute != SZFriendsRouteMethodBluetooth || !link.channel.pieces) return;
+    NSData *wire = [frame dataForTag:SZFriendsFieldID], *data = [frame dataForTag:SZFriendsFieldData];
+    uint64_t offset = 0;
+    if (wire.length != 16 || data.length == 0 || ![frame getUInt64:&offset forTag:SZFriendsFieldOffset]) return;
+    uint64_t piece = 1ull << SZFriendsPieceShift, end = offset + data.length;
+    NSMutableIndexSet *whole = [NSMutableIndexSet indexSet];
+    for (uint64_t p = offset / piece; (p + 1) * piece <= end; p++) [whole addIndex:(NSUInteger)p];
+    if (whole.count == 0) return;
+    for (SZFriendsFrame *have in SZFriendsHaveFramesWithPieces(wire, [NSData data], [NSData data],
+                                                               SZFriendsIndexesAsRanges(whole))) {
+        [link.channel sendFrame:have];
+    }
+}
+
+- (BOOL)link:(SZFriendsPeerLink *)link receivedCopyOrPullFrame:(SZFriendsFrame *)frame {
     if ([self link:link receivedPullFrame:frame]) return YES; // a file pulled from several holders (+Pulls)
     NSString *again = link.againExchange.copyingByBlocks, *sync = link.syncExchange.copyingByBlocks;
     if (again == nil && sync == nil) return NO;
@@ -276,7 +332,10 @@ static double SZFriendsCopyNow(void) {
                                   fraction:(double)served.serve.acknowledgedBytes / (double)served.size];
         [self progressChanged];
     }
-    if (served.serve.allAcknowledged) [self endServe:transferID onLink:link];
+    if (served.serve.allAcknowledged) {
+        [self logServe:served transfer:transferID link:link what:@"ends, every block asked acknowledged"];
+        [self endServe:transferID onLink:link];
+    }
     [self pumpCopiesOnLink:link];
     return YES;
 }

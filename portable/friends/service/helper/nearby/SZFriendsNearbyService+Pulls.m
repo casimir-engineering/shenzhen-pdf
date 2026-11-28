@@ -12,53 +12,28 @@
 
 #import "service/helper/nearby/SZFriendsNearbyDevices.h"
 #import "service/helper/nearby/SZFriendsNearbyInternal.h"
+#import "service/helper/nearby/SZFriendsNearbyPullState.h"
 #import "service/sync/SZFriendsAgain.h"
 #import "service/sync/SZFriendsSync.h"
 #import "service/transfer/SZFriendsBlockCopy.h"
 #import "service/transfer/SZFriendsPull.h"
 
-// A file no holder could give is tried again after this long.
-static const NSTimeInterval SZFriendsPullNotNow = 5;
+const NSTimeInterval SZFriendsPullNotNow = 5;
 // The pull's timers (silent holders, the endgame), and how often a copy running by itself looks for a Get again.
 static const NSTimeInterval SZFriendsPullTick = 0.25;
 
-static double SZFriendsPullNow(void) {
+double SZFriendsPullNow(void) {
     return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9;
 }
 
-// One device a pull asks: by AGAIN (the friend who sent the file) or by SYNC (another of the person's devices).
-@interface SZFriendsPullHolder : NSObject
-@property(nonatomic, weak) SZFriendsPeerLink *link;
-@property(nonatomic) SZFriendsSourceID source;
-@property(nonatomic) BOOL sync;
-@property(nonatomic) SZFriendsRouteMethod route;
-@property(nonatomic) BOOL up;  // its BLOCKS FOLLOW named the copy's tree: it serves
-@property(nonatomic) BOOL out; // it answered NONE, or its tree is not the copy's: not asked again in this pull
-@property(nonatomic) uint32_t delivered;
-@end
 @implementation SZFriendsPullHolder
-@end
-
-@interface SZFriendsPullCopy : NSObject
-@property(nonatomic, copy) NSString *transferID;
-@property(nonatomic, strong, nullable) SZFriendsAgainFile *again;   // Get again
-@property(nonatomic, strong, nullable) SZFriendsSyncFileRecord *own; // a copy from the person's own devices
-@property(nonatomic, copy, nullable) NSString *friendConversation;   // the friend who sent it, who may give it too
-@property(nonatomic) uint64_t size;
-@property(nonatomic, strong) SZFriendsBlockCopy *blockCopy;
-@property(nonatomic, strong, nullable) SZFriendsPull *pull;
-@property(nonatomic, copy, nullable) NSData *root;
-@property(nonatomic) uint8_t shift;
-@property(nonatomic, strong) NSMutableArray<SZFriendsPullHolder *> *holders;
-@property(nonatomic) uint32_t probes; // blocks asked before the tree was known, one per holder
 @end
 @implementation SZFriendsPullCopy
 @end
 
 static uint64_t SZFriendsNextPullSource = 0;
 
-// The `n`th block of `ranges` (wrapping), so each holder's first ask is a different block.
-static uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
+uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
     const uint32_t *pairs = ranges.bytes;
     uint64_t total = 0;
     for (NSUInteger i = 0; i < ranges.length / 8; i++) total += pairs[2 * i + 1];
@@ -110,6 +85,7 @@ static uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
     if (self.shutDown) return;
     [self dropUnwantedPull];
     [self preemptForAsked];
+    [self unstickPull];
     if (self.currentPull == nil) [self startPull];
     [self attachHolders];
     [self drivePull];
@@ -208,6 +184,7 @@ static uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
     current.own = own;
     current.friendConversation = again ? conversation : (own.outgoing ? nil : own.conversationID);
     current.size = again ? again.size : own.size;
+    current.startedAt = SZFriendsPullNow();
     NSString *partial = [self.services.transfers.receivedDirectory stringByAppendingPathComponent:@".partial"];
     [NSFileManager.defaultManager createDirectoryAtPath:partial withIntermediateDirectories:YES
                                              attributes:@{NSFilePosixPermissions : @0700} error:NULL];
@@ -326,6 +303,7 @@ static uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
     SZFriendsPullHolder *holder = [current.transferID isEqualToString:transferID] ? [self holderOfLink:link] : nil;
     if (holder == nil) return NO;
     double now = SZFriendsPullNow();
+    current.heardAt = now;
     if (root == nil) {
         holder.out = YES;
         if (!holder.sync && gone && current.again != nil) {
@@ -367,7 +345,19 @@ static uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
     SZFriendsPullHolder *holder = [self holderOfLink:link];
     if (holder == nil || !holder.up || holder.out) return NO;
     double now = SZFriendsPullNow();
+    current.heardAt = now;
     [current.pull heard:holder.source now:now];
+    if (now - MAX(current.loggedAt, current.startedAt) >= 2) {
+        uint64_t received = current.blockCopy.receivedBytes;
+        double since = now - MAX(current.loggedAt, current.startedAt);
+        SZFriendsHelperLog(@"pull %@ after %.1f s: %.1f MB of %.1f MB here (%.2f MB/s lately), over %@; %@",
+                           [transferID substringToIndex:MIN((NSUInteger)8, transferID.length)], now - current.startedAt,
+                           received / 1e6, current.size / 1e6, (received - MIN(received, current.loggedBytes)) / 1e6 / since,
+                           SZFriendsTraceRouteName(holder.route),
+                           current.pull ? [current.pull describeSource:holder.source now:now] : @"no planner yet");
+        current.loggedAt = now;
+        current.loggedBytes = received;
+    }
     if (frame.type == SZFriendsFrameTypeHashes) {
         NSData *index = [frame dataForTag:SZFriendsFieldIndex], *hashes = [frame dataForTag:SZFriendsFieldHashes];
         const uint8_t *b = index.bytes;
@@ -423,8 +413,13 @@ static uint32_t SZFriendsNthBlock(NSData *ranges, uint32_t n) {
         [shares addObject:[NSString stringWithFormat:@"%@ %u%@", holder.sync ? @"own device" : @"friend",
                                                      holder.delivered, holder.out ? @" (out)" : @""]];
     }
-    SZFriendsHelperLog(@"pulled a file from %lu holders, blocks each: %@", (unsigned long)current.holders.count,
-                       [shares componentsJoinedByString:@", "]);
+    double seconds = MAX(SZFriendsPullNow() - current.startedAt, 0.001);
+    NSMutableArray<NSString *> *routes = [NSMutableArray array];
+    for (SZFriendsPullHolder *holder in current.holders) [routes addObject:SZFriendsTraceRouteName(holder.route)];
+    SZFriendsHelperLog(@"pulled a file from %lu holders, blocks each: %@; %.1f MB in %.1f s, %.2f MB/s, over %@",
+                       (unsigned long)current.holders.count, [shares componentsJoinedByString:@", "],
+                       current.size / 1e6, seconds, current.size / 1e6 / seconds,
+                       [routes componentsJoinedByString:@", "]);
     NSString *path = [current.blockCopy finish];
     if (path == nil) {
         SZFriendsHelperLog(@"a file pulled from its holders did not check");

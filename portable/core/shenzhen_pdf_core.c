@@ -25,8 +25,7 @@
 /* struct spdf_document and its page caches live in spdf_core_document.h. */
 #include "spdf_core_document.h"
 
-static spdf_core_progressive_hooks progressive_hooks; /* zero unless a frontend downloads documents */
-void spdf_core_set_progressive_hooks(const spdf_core_progressive_hooks* hooks) { progressive_hooks = *hooks; }
+#include "spdf_core_open_hooks.h"
 
 /* Which rendition a render draws, and what colour its paper is cleared to.
  * doc->dark_doc is NULL for every format but Markdown (see the header). */
@@ -38,15 +37,6 @@ static int render_paper_value(const spdf_document* doc, unsigned flags) {
     /* The dark paper (#1E1E1E) is a neutral grey, so one channel clears all three. */
     return render_document(doc, flags) == doc->doc ? 0xFF : (int)(spdf_recolor_default_dark_theme().paper_rgb & 0xFF);
 }
-
-/* Core-private body of the public cancellation token: just an fz_cookie.
- * cancel() writes cookie.abort from any thread while a render on another
- * thread polls it; abort is a plain int flag that mupdf only ever reads
- * during a run, so the unsynchronized write is benign (worst case the
- * render aborts at the next poll point). */
-struct spdf_render_token {
-    fz_cookie cookie;
-};
 
 spdf_render_token* spdf_render_token_new(void) {
     return (spdf_render_token*)calloc(1, sizeof(spdf_render_token));
@@ -140,8 +130,8 @@ spdf_document* spdf_open_with_password(const char* path, const char* password, s
     fz_try(ctx) {
         fz_register_document_handlers(ctx);
         doc = progressive_hooks.open ? progressive_hooks.open(ctx, path) : NULL; /* a path still downloading */
-        if (!doc) doc = fz_open_document(ctx, path);
-        else opened_progressive = 1;
+        if (doc) opened_progressive = 1;
+        else doc = open_with_hooks(ctx, path); /* camera frames, RAW photos, pictures' text: spdf_core_open_hooks.h */
         password_protected = fz_needs_password(ctx, doc) != 0;
         if (password_protected && !password) {
             open_status = SPDF_OPEN_PASSWORD_REQUIRED;
@@ -158,7 +148,7 @@ spdf_document* spdf_open_with_password(const char* path, const char* password, s
             opened->doc = doc;
             opened->password_protected = password_protected;
             opened->authentication = auth_result;
-            opened->progressive = opened_progressive;
+            spdf_note_opened(opened, path, opened_progressive); /* sets progressive; spdf_core_open_hooks.h */
             spdf_recolor_page_cache_reset(&opened->recolor_pages);
             opened->picture_document = spdf_recolor_path_is_picture(path) ? 1 : -1;
             opened->page_count = fz_count_pages(ctx, doc);
@@ -207,17 +197,6 @@ spdf_document* spdf_open_with_password(const char* path, const char* password, s
 
 spdf_document* spdf_open(const char* path, char* err, size_t err_len) {
     return spdf_open_with_password(path, NULL, NULL, NULL, err, err_len);
-}
-
-void spdf_close(spdf_document* doc) {
-    if (!doc) return;
-    spdf_drop_page_list_cache(doc, -1);
-    if (doc->dark_doc) fz_drop_document(doc->ctx, doc->dark_doc);
-    if (doc->doc) fz_drop_document(doc->ctx, doc->doc);
-    if (doc->ctx) fz_drop_context(doc->ctx);
-    free(doc->title);
-    free(doc->page_sizes);
-    free(doc);
 }
 
 int spdf_page_count(spdf_document* doc) {
@@ -1342,9 +1321,9 @@ int spdf_load_comments(spdf_document* doc, spdf_comments* out, char* err, size_t
         if (pdf) {
             for (i = 0; i < doc->page_count; ++i) {
                 pdf_annot* annot;
-                pdf_obj* annots;
+                pdf_obj* annots = pdf_dict_get(doc->ctx, pdf_lookup_page_obj(doc->ctx, pdf, i), PDF_NAME(Annots));
+                if (pdf_array_len(doc->ctx, annots) == 0) continue; /* most pages: no page load at all */
                 page = pdf_load_page(doc->ctx, pdf, i);
-                annots = pdf_dict_get(doc->ctx, page->obj, PDF_NAME(Annots));
                 for (annot = pdf_first_annot(doc->ctx, page); annot; annot = pdf_next_annot(doc->ctx, annot)) {
                     pdf_obj* obj = pdf_annot_obj(doc->ctx, annot);
                     pdf_obj* popup = pdf_dict_get(doc->ctx, obj, PDF_NAME(Popup));
@@ -2046,9 +2025,7 @@ int spdf_delete_all_text(spdf_document* doc, const char* path, char* err, size_t
          * file rather than left behind as orphans. */
         options = pdf_default_write_options;
         options.do_garbage = 2;
-        options.do_compress = 1;
-        options.do_compress_images = 1;
-        options.do_compress_fonts = 1;
+        options.do_compress = options.do_compress_images = options.do_compress_fonts = 1;
         temp_path = create_temp_save_path(doc->ctx, path);
         pdf_save_document(doc->ctx, pdf, temp_path, &options);
         spdf_drop_page_list_cache(doc, -1);
@@ -2140,6 +2117,7 @@ int spdf_save_document(spdf_document* doc, const char* path, char* err, size_t e
             save_path = temp_path;
         }
         pdf_save_document(doc->ctx, pdf, save_path, &options);
+        if (incremental) spdf_follow_incremental_save(doc->ctx, pdf);
     }
     fz_catch(doc->ctx) {
         set_error(err, err_len, fz_caught_message(doc->ctx));
@@ -2159,7 +2137,7 @@ int spdf_save_document(spdf_document* doc, const char* path, char* err, size_t e
         }
         free(temp_path);
     }
-    return 1;
+    return spdf_note_saved(doc, path); /* 1; the file as saved (spdf_core_open_hooks.h) */
 }
 
 /* Tolerant UTF-8 scan shared by the script detectors: decodes the next code

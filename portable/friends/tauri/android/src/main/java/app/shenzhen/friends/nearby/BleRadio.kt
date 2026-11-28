@@ -39,17 +39,7 @@ import android.os.ParcelUuid
 import android.util.Log
 import app.tauri.plugin.Channel
 import app.tauri.plugin.JSObject
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-
-private val SERVICE: UUID = UUID.fromString("22FB96F7-C35A-45B5-9673-1CAC64EC8E75")
-private val PUBLIC: UUID = UUID.fromString("C8B26601-A773-4E6D-BC10-BA6F596D92C1")
-private val PRESENCE_CHARACTERISTIC: UUID = UUID.fromString("9F2BC83C-9A97-49C4-9F30-19D368A135BA")
-private val PUBLIC_CHARACTERISTIC: UUID = UUID.fromString("E66577A2-9C37-4D7B-876E-03127666B7DA")
-/** Not read by anyone: it only holds handles (openServer). Its characteristics follow it, SPACER + 1, + 2, … */
-private val SPACER: UUID = UUID.fromString("5A0E6F3D-6C1B-4C8E-9D27-3F1B2E8A4C00")
-/** 24 characteristics: 49 handles, past a dead server's leftovers (8 on the phone where this was found). */
-private const val SPACER_CHARACTERISTICS = 24
 
 /** One line per radio event worth seeing in `adb logcat -s SZFriendsBle` (scripts/friends/ble-hardware-check.sh). */
 private const val TAG = "SZFriendsBle"
@@ -59,6 +49,7 @@ class BleRadio(private val context: Context) {
     private val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager?
     private val adapter: BluetoothAdapter? get() = manager?.adapter
     private val handler = Handler(Looper.getMainLooper())
+    private val links = BleLinkSpeed(context, handler)
 
     /** Whether this phone has Bluetooth LE at all. */
     val present: Boolean
@@ -151,7 +142,7 @@ class BleRadio(private val context: Context) {
                     PUBLIC_CHARACTERISTIC -> publicValue ?: ByteArray(0)
                     else -> ByteArray(0)
                 }
-                Log.i(TAG, "served ${characteristic.uuid.toString().take(8)} to ${device.address} offset=$offset size=${value.size}")
+                Log.i(TAG, "served ${characteristic.uuid.toString().take(8)} to ${logName(device.address)} offset=$offset size=${value.size}")
                 val gatt = server ?: return
                 if (offset > value.size) {
                     gatt.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
@@ -163,35 +154,8 @@ class BleRadio(private val context: Context) {
         }
         val opened = manager?.openGattServer(context, callback) ?: return
         // The spacer goes first and the Friends service only once it is in (a server takes one service at a time).
-        opened.addService(spacer())
+        opened.addService(spacerService())
         server = opened
-    }
-
-    /** The Friends service, added once the spacer is in. */
-    private fun friendsService(): BluetoothGattService {
-        val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        for (id in listOf(PRESENCE_CHARACTERISTIC, PUBLIC_CHARACTERISTIC)) {
-            val read = BluetoothGattCharacteristic.PROPERTY_READ
-            val readable = BluetoothGattCharacteristic.PERMISSION_READ
-            service.addCharacteristic(BluetoothGattCharacteristic(id, read, readable))
-        }
-        return service
-    }
-
-    // Handles nobody may answer on. A GATT server that went away without the stack forgetting its handles (seen on
-    // HyperOS 2 / Android 16: a dead server's four characteristics stayed in the stack's handle map) leaves them
-    // behind at the end of the attribute table, exactly where the next service lands. Reads of the Friends values
-    // then went to the dead server and were never answered, so no Mac could read this phone. The spacer takes those
-    // handles, so the Friends service starts past them; readers look the Friends service up by its UUID.
-    private fun spacer(): BluetoothGattService {
-        val service = BluetoothGattService(SPACER, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        for (i in 1..SPACER_CHARACTERISTICS) {
-            val id = UUID(SPACER.mostSignificantBits, SPACER.leastSignificantBits + i)
-            service.addCharacteristic(
-                BluetoothGattCharacteristic(id, BluetoothGattCharacteristic.PROPERTY_READ, BluetoothGattCharacteristic.PERMISSION_READ)
-            )
-        }
-        return service
     }
 
     @Synchronized
@@ -209,7 +173,7 @@ class BleRadio(private val context: Context) {
                 val last = reported[address]
                 if (last != null && last.first == public && now - last.second < 10_000) return
                 if (last == null || last.first != public) {
-                    Log.i(TAG, "seen $address public=$public rssi=${result.rssi} record=${hex(result.scanRecord?.bytes)}")
+                    Log.i(TAG, "seen ${logName(address)} public=$public rssi=${result.rssi} record=${hex(result.scanRecord?.bytes)}")
                 }
                 reported[address] = Pair(public, now)
                 send(JSObject().put("kind", "discovered").put("peripheral", address).put("public", public))
@@ -290,9 +254,14 @@ class BleRadio(private val context: Context) {
             val opened = channel
             while (socket != null && opened != null) {
                 val accepted = runCatching { socket.accept() }.getOrNull() ?: break
-                val id = Streams.add(accepted.inputStream, accepted.outputStream, accepted, opened)
+                val link = links.accepted(accepted)
+                val owner = java.io.Closeable {
+                    runCatching { accepted.close() }
+                    runCatching { link.close() }
+                }
+                val id = Streams.add(accepted.inputStream, accepted.outputStream, owner, opened, link::moved)
                 val peer = accepted.remoteDevice?.address
-                Log.i(TAG, "accepted channel from $peer public=$public")
+                Log.i(TAG, "accepted channel from ${logName(peer)} public=$public")
                 send(JSObject().put("kind", "accepted").put("stream", id).put("public", public).put("peer", peer))
             }
         }, "szfriends-l2cap-listen").start()
@@ -320,7 +289,7 @@ class BleRadio(private val context: Context) {
             }
             runCatching { gatt.disconnect() }
             runCatching { gatt.close() }
-            Log.i(TAG, "read $peripheral value=${hex(value)} public=${hex(publicRead)}")
+            Log.i(TAG, "read ${logName(peripheral)} value=${hex(value)} public=${hex(publicRead)}")
             send(
                 JSObject().put("kind", "read").put("peripheral", peripheral).put("value", hex(value))
                     .put("publicValue", hex(publicRead))
@@ -394,6 +363,8 @@ class BleRadio(private val context: Context) {
         }
         var settled = false
         var gatt: BluetoothGatt? = null
+        /** Whether this phone asked for the ATT MTU before the channel (so the link need not ask again). */
+        var mtuAsked = false
         fun closeGatt() {
             runCatching { gatt?.disconnect() }
             runCatching { gatt?.close() }
@@ -403,7 +374,7 @@ class BleRadio(private val context: Context) {
                 if (settled) return
                 settled = true
             }
-            Log.i(TAG, "open $peripheral psm=$psm failed: $why")
+            Log.i(TAG, "open ${logName(peripheral)} psm=$psm failed: $why")
             closeGatt()
             send(JSObject().put("kind", "opened").put("dial", dial))
         }
@@ -416,7 +387,7 @@ class BleRadio(private val context: Context) {
                 Thread.sleep(if (attempt == 1) 1_500L else 2_000L)
                 if (settled) break
                 socket = runCatching { device.createInsecureL2capChannel(psm).apply { connect() } }
-                Log.i(TAG, "open $peripheral psm=$psm attempt $attempt: ${socket.exceptionOrNull()?.message ?: "ok"}")
+                Log.i(TAG, "open ${logName(peripheral)} psm=$psm attempt $attempt: ${socket.exceptionOrNull()?.message ?: "ok"}")
                 if (socket.isSuccess) break
             }
             val connected = socket.getOrNull()
@@ -426,7 +397,7 @@ class BleRadio(private val context: Context) {
                     if (!settled) {
                         settled = true
                         closeGatt()
-                        Log.i(TAG, "open $peripheral psm=$psm failed: ${socket.exceptionOrNull()?.message}")
+                        Log.i(TAG, "open ${logName(peripheral)} psm=$psm failed: ${socket.exceptionOrNull()?.message}")
                         send(JSObject().put("kind", "opened").put("dial", dial))
                     }
                     return@Thread
@@ -435,12 +406,14 @@ class BleRadio(private val context: Context) {
             }
             val link = connected ?: return@Thread
             val reports = opened ?: return@Thread
-            Log.i(TAG, "open $peripheral psm=$psm ok")
+            Log.i(TAG, "open ${logName(peripheral)} psm=$psm ok")
+            val speed = links.dialled(gatt, link, peripheral, "open ${logName(peripheral)}", mtuAsked)
             val owner = java.io.Closeable {
                 runCatching { link.close() }
+                speed.close()
                 closeGatt()
             }
-            val id = Streams.add(link.inputStream, link.outputStream, owner, reports)
+            val id = Streams.add(link.inputStream, link.outputStream, owner, reports, speed::moved)
             send(JSObject().put("kind", "opened").put("dial", dial).put("stream", id))
         }, "szfriends-l2cap-open").start()
 
@@ -452,10 +425,25 @@ class BleRadio(private val context: Context) {
             }
             connectChannel()
         }
+        var discovering = false
+        fun discover(connected: BluetoothGatt) {
+            synchronized(this) {
+                if (discovering) return
+                discovering = true
+            }
+            if (!connected.discoverServices()) startChannelOnce()
+        }
         val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(connected: BluetoothGatt, status: Int, state: Int) {
                 when (state) {
-                    BluetoothProfile.STATE_CONNECTED -> if (!connected.discoverServices()) startChannelOnce()
+                    BluetoothProfile.STATE_CONNECTED -> {
+                        // Full-size packets before the channel: the MTU exchange is what makes Android lengthen its LE
+                        // packets, and asked only once the channel was up it took effect seconds into a copy (the
+                        // phone's data reached a Mac at 30 KB/s, then 80). Services after the answer, or after 2 s.
+                        links.preferFastPhy(connected)
+                        mtuAsked = runCatching { connected.requestMtu(517) }.getOrDefault(false)
+                        if (mtuAsked) handler.postDelayed({ discover(connected) }, 2_000) else discover(connected)
+                    }
                     BluetoothProfile.STATE_DISCONNECTED -> fail("disconnected (status $status)")
                 }
             }
@@ -473,6 +461,19 @@ class BleRadio(private val context: Context) {
             override fun onCharacteristicRead(
                 connected: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
             ) = startChannelOnce()
+
+            override fun onPhyUpdate(connected: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+                Log.i(TAG, "link open ${logName(peripheral)}: PHY tx $txPhy rx $rxPhy (status $status)")
+            }
+
+            override fun onMtuChanged(connected: BluetoothGatt, mtu: Int, status: Int) {
+                Log.i(TAG, "link open ${logName(peripheral)}: MTU $mtu (status $status)")
+                discover(connected)
+            }
+
+            @Suppress("unused") // called by the platform (noteInterval)
+            fun onConnectionUpdated(connected: BluetoothGatt, interval: Int, latency: Int, timeout: Int, status: Int) =
+                links.noteInterval(connected, interval, latency, status)
         }
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         if (gatt == null) return fail("no GATT connection")

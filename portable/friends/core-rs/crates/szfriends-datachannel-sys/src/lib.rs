@@ -172,6 +172,13 @@ pub fn log_to_stderr(warnings: bool) {
     unsafe { ffi::rtcInitLogger(level, Some(on_log)) };
 }
 
+/// The stack's log at `level` (rtc.h's numbers: 3 warning, 4 info, 5 debug) to stderr; test builds only, since its
+/// lines carry addresses. Needs SZFRIENDS_DATACHANNEL_LOGGING=1 at build time for libjuice's own lines.
+pub fn log_to_stderr_at(level: u8) {
+    // SAFETY: `on_log` is a valid callback for the life of the process.
+    unsafe { ffi::rtcInitLogger(ffi::rtcLogLevel::from(level), Some(on_log)) };
+}
+
 /// One worker thread for every peer connection (ADR 0009 § Configuration; the stack's default is one per core). It
 /// applies when the pool's threads are spawned, so call it once, before the first peer connection.
 pub fn set_thread_pool_size(count: u32) {
@@ -187,6 +194,8 @@ pub struct SctpSettings {
     pub send_buffer: Option<u32>,
     /// 0 RFC 2581/4960, 1 HighSpeed TCP, 2 H-TCP, 3 RTCC.
     pub congestion_control: Option<u8>,
+    /// Packets sent at most per acknowledgement (usrsctp's max burst); `None` keeps the stack's 10.
+    pub max_burst: Option<u8>,
 }
 
 pub fn set_sctp_settings(settings: SctpSettings) {
@@ -195,6 +204,7 @@ pub fn set_sctp_settings(settings: SctpSettings) {
         recvBufferSize: size(settings.receive_buffer),
         sendBufferSize: size(settings.send_buffer),
         congestionControlModule: settings.congestion_control.map_or(0, c_int::from),
+        maxBurst: settings.max_burst.map_or(0, c_int::from),
         ..ffi::rtcSctpSettings::default()
     };
     // SAFETY: `raw` outlives the call, which copies the settings.

@@ -20,16 +20,23 @@ static const SZFriendsTransferKey SZFriendsPullKey = 0;
 @implementation SZFriendsPull {
     SZFriendsScheduler *_scheduler;
     NSMutableDictionary<NSNumber *, NSMutableIndexSet *> *_asked; // per source: asked, not delivered nor told about
+    // When each block was asked of each source (source -> block -> time): its arrival then measures that source's round
+    // trip, asking included. Credited at arrival alone, every round trip read 0 and the lane stayed at its floor of 8
+    // blocks in flight; by block alone, a block asked again of a second source credited the first with its time.
+    NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, NSNumber *> *> *_askedAt;
+    double _now;
     uint8_t _nextIndex;
 }
 
 - (instancetype)initWithGeometry:(SZFriendsBlockGeometry)geometry missing:(NSData *)missing now:(double)now {
     if ((self = [super init])) {
         _geometry = geometry;
-        _scheduler = [[SZFriendsScheduler alloc] initWithPhone:NO directWiFiKeepsInternet:YES];
+        _scheduler = [[SZFriendsScheduler alloc] initWithPhone:NO directWiFi:NO];
         [_scheduler addTransfer:SZFriendsPullKey geometry:geometry];
         [_scheduler want:SZFriendsPullKey ranges:missing now:now];
         _asked = [NSMutableDictionary dictionary];
+        _askedAt = [NSMutableDictionary dictionary];
+        _now = now;
     }
     return self;
 }
@@ -45,32 +52,53 @@ static const SZFriendsTransferKey SZFriendsPullKey = 0;
 - (void)sourceDown:(SZFriendsSourceID)source now:(double)now {
     if (_asked[@(source)] == nil) return;
     [_asked removeObjectForKey:@(source)];
+    [_askedAt removeObjectForKey:@(source)];
     [_scheduler laneEvent:[SZFriendsLaneEvent down:source] now:now];
 }
 
 - (void)heard:(SZFriendsSourceID)source now:(double)now {
+    _now = now;
     [_scheduler heard:source now:now];
 }
 
 - (void)arrived:(SZFriendsSourceID)source block:(uint32_t)block now:(double)now {
     if (block >= _geometry.blocks || [_scheduler isDone:SZFriendsPullKey]) return;
+    _now = now;
     [_asked[@(source)] removeIndex:block];
     // Credited to that source as a copy sent whole: its rate and round trip are measured this way.
-    [_scheduler sent:source transfer:SZFriendsPullKey block:block now:now];
+    NSNumber *askedAt = _askedAt[@(source)][@(block)];
+    for (NSMutableDictionary *times in _askedAt.allValues) [times removeObjectForKey:@(block)];
+    [_scheduler sent:source transfer:SZFriendsPullKey block:block at:askedAt ? askedAt.doubleValue : now now:now];
     [_scheduler have:SZFriendsPullKey ranges:SZFriendsRange(block, 1) now:now];
 }
 
 - (void)failed:(uint32_t)block now:(double)now {
     for (NSMutableIndexSet *asked in _asked.allValues) [asked removeIndex:block];
+    for (NSMutableDictionary *times in _askedAt.allValues) [times removeObjectForKey:@(block)];
     [_scheduler want:SZFriendsPullKey ranges:SZFriendsRange(block, 1) now:now];
 }
 
 - (void)tick:(double)now {
+    _now = now;
     [_scheduler tick:now];
 }
 
 - (double)nextTimer {
     return [_scheduler nextTimer];
+}
+
+- (NSString *)describeSource:(SZFriendsSourceID)source now:(double)now {
+    double rate = 0, rtt = 0;
+    BOOL measured = NO, silent = NO, reaches = NO;
+    uint64_t inFlight = 0;
+    if (![_scheduler describeLane:source rate:&rate rtt:&rtt measured:&measured inFlight:&inFlight silent:&silent
+                          reaches:&reaches now:now]) {
+        return @"no lane";
+    }
+    uint64_t block = 1ull << _geometry.shift;
+    return [NSString stringWithFormat:@"lane %.1f MB/s, rtt %.0f ms, %.1f MB asked, cap %.1f MB%@", rate / 1e6,
+                                      rtt * 1000, inFlight / 1e6, [_scheduler capOfLane:source blockBytes:block] / 1e6,
+                                      silent ? @", silent" : @""];
 }
 
 - (BOOL)done {
@@ -91,6 +119,8 @@ static const SZFriendsTransferKey SZFriendsPullKey = 0;
         case SZFriendsScheduleSend:
             if (asked == nil) break;
             [asked addIndex:action.block];
+            if (_askedAt[@(action.lane)] == nil) _askedAt[@(action.lane)] = [NSMutableDictionary dictionary];
+            _askedAt[@(action.lane)][@(action.block)] = @(_now);
             [entry(wants, action.lane) addIndex:action.block];
             [haves[@(action.lane)] removeIndex:action.block];
             break;
@@ -99,10 +129,12 @@ static const SZFriendsTransferKey SZFriendsPullKey = 0;
                 [asked removeIndex:action.block];
                 [entry(haves, action.lane) addIndex:action.block];
             }
+            [_askedAt[@(action.lane)] removeObjectForKey:@(action.block)];
             [wants[@(action.lane)] removeIndex:action.block];
             break;
         // Sources are the sessions that hold the file; the scheduler's lane requests do not apply.
         case SZFriendsScheduleOpenLane:
+        case SZFriendsScheduleOpenLaneBeside:
         case SZFriendsScheduleCloseLane: break;
         }
     }

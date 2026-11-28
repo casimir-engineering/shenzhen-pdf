@@ -145,6 +145,17 @@ impl BlockCopy {
     }
 
     /// The shift to ask with: the announced tree's, else this build's for the size.
+    /// Whether the file's leaves are known and checked against its root (from HASHES, or from the map of a copy
+    /// resumed), so a planner can start.
+    pub fn leaves_known(&self) -> bool {
+        self.assembly.as_ref().is_some_and(|a| a.leaves().is_some())
+    }
+
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     pub fn shift(&self) -> u8 {
         self.header.map_or_else(|| Geometry::for_size(self.size).map_or(20, |g| g.shift), |h| h.geometry.shift)
     }
@@ -352,6 +363,11 @@ mod tests {
             let _ = copy.part(o, &data[o as usize..o as usize + l]);
         }
         assert!(copy.is_complete());
+        // Stopped whole before it was kept (a restart at that moment): reopened, it is complete at once, which is what
+        // a pull checks so it finishes instead of asking holders whose PARTs could only come too late.
+        copy.pause();
+        let copy = BlockCopy::open(data.len() as u64, digest, partial.clone(), map.clone()).unwrap();
+        assert!(copy.is_complete() && copy.missing().is_empty(), "{:?}", copy.missing());
         let path = copy.finish().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert!(!map.exists());

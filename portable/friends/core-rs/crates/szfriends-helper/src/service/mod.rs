@@ -28,6 +28,7 @@ mod blocks;
 mod boost;
 mod device_files;
 mod devices;
+mod direct_wifi;
 mod facts;
 mod friend_links;
 mod intents;
@@ -48,13 +49,17 @@ mod online;
 #[path = "online_off.rs"]
 mod online;
 pub(crate) mod pulls;
+mod radio_pace;
 pub mod reset;
 mod room;
 pub mod seed;
 mod serving;
 mod sessions;
+mod tcp_health;
+mod test_routes;
 mod transfers;
 mod views;
+mod write_rate;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -201,6 +206,10 @@ impl Service {
     }
 
     fn run(identity: Identity, store: Store) -> Arc<Self> {
+        let switches = compiled_test_switches();
+        if !switches.is_empty() {
+            log!("test build: compiled with {} (never a release)", switches.join(", "));
+        }
         let (input, inbox) = channel();
         let busy = Arc::new(AtomicBool::new(false));
         let identity_key = Some(identity.public_key());
@@ -307,46 +316,13 @@ pub const ENV_TEST_FAST_TRANSFERS: &str = "SZFRIENDS_TEST_FAST_TRANSFERS";
 pub const ENV_TEST_COPIES_BY_BLOCKS: &str = "SZFRIENDS_TEST_COPIES_BY_BLOCKS";
 /// A test home's switch for lanes (ADR 0018 § 6): "0" opens and admits none.
 pub const ENV_TEST_LANES: &str = "SZFRIENDS_TEST_LANES";
-/// A test home's switches for AES-GCM lanes and compressed parts (ADR 0018 § 9.2, § 9.4): "0" leaves that bit out of
-/// the handshake, so the pair runs without it (the bench's before and after).
+/// A test home's switches for AES-GCM lanes, AES sessions and compressed parts (ADR 0018 § 9.2, § 9.4): "0"
+/// leaves that bit out of the handshake, so the pair runs without it (the bench's before and after).
 pub const ENV_TEST_AES_LANES: &str = "SZFRIENDS_TEST_AES_LANES";
+pub const ENV_TEST_AES_SESSION: &str = "SZFRIENDS_TEST_AES_SESSION";
 pub const ENV_TEST_COMPRESSED_PARTS: &str = "SZFRIENDS_TEST_COMPRESSED_PARTS";
-/// A test home's emulated route rates, `lan=1250000,bluetooth=175000` (bytes per second each side writes at), so
-/// lanes over several routes can be measured on one computer (WP5's bench emulates one route at a time).
-pub const ENV_TEST_ROUTE_RATES: &str = "SZFRIENDS_TEST_ROUTE_RATES";
-/// A test home's file: while it names a route (`lan`, `bluetooth`, …), links on it write nothing (out of range).
-pub const ENV_TEST_ROUTE_SILENCE: &str = "SZFRIENDS_TEST_ROUTE_SILENCE";
-
-/// The names `SZFRIENDS_TEST_ROUTE_RATES` and `SZFRIENDS_TEST_ROUTE_SILENCE` use.
-pub(crate) fn route_name(route: szfriends_core::wire::RouteMethod) -> &'static str {
-    use szfriends_core::wire::RouteMethod;
-    match route {
-        RouteMethod::Lan => "lan",
-        RouteMethod::PeerToPeerWifi => "p2p_wifi",
-        RouteMethod::Bluetooth => "bluetooth",
-        RouteMethod::Internet => "internet",
-        RouteMethod::Relay => "relay",
-        RouteMethod::None => "none",
-    }
-}
-
-fn route_rates(text: &str) -> HashMap<szfriends_core::wire::RouteMethod, f64> {
-    use szfriends_core::wire::RouteMethod;
-    text.split(',')
-        .filter_map(|pair| {
-            let (name, rate) = pair.split_once('=')?;
-            let route = match name.trim() {
-                "lan" => RouteMethod::Lan,
-                "p2p_wifi" => RouteMethod::PeerToPeerWifi,
-                "bluetooth" => RouteMethod::Bluetooth,
-                "internet" => RouteMethod::Internet,
-                "relay" => RouteMethod::Relay,
-                _ => return None,
-            };
-            Some((route, rate.trim().parse::<f64>().ok().filter(|r| *r > 0.0)?))
-        })
-        .collect()
-}
+pub(crate) use test_routes::{route_name, route_rates};
+pub use test_routes::{ENV_TEST_ROUTE_BUFFERS, ENV_TEST_ROUTE_DELAYS, ENV_TEST_ROUTE_RATES, ENV_TEST_ROUTE_SILENCE};
 
 pub(crate) struct State {
     pub identity: Identity,
@@ -390,6 +366,10 @@ pub(crate) struct State {
     pub route_rates: HashMap<szfriends_core::wire::RouteMethod, f64>,
     /// A test home's file naming routes to silence (`SZFRIENDS_TEST_ROUTE_SILENCE`), as out of range.
     pub route_silence: Option<std::path::PathBuf>,
+    /// A test home's emulated stacks and delays over a platform's stream (`SZFRIENDS_TEST_ROUTE_BUFFERS`, bytes, and
+    /// `SZFRIENDS_TEST_ROUTE_DELAYS`, milliseconds).
+    pub route_buffers: HashMap<szfriends_core::wire::RouteMethod, f64>,
+    pub route_delays: HashMap<szfriends_core::wire::RouteMethod, f64>,
     /// One profile on several computers: the join state and the sync engine.
     pub devices: devices::DeviceArea,
     /// Get again: giving friends files again, and copying files again from them.
@@ -400,9 +380,30 @@ pub(crate) struct State {
     pub notify: notifications::NotifyArea,
     /// Something changed since the views were last brought up to date.
     pub dirty: bool,
+    /// When the views were last brought up to date: while a copy runs every PART marks them changed, and building
+    /// every view's snapshot after each one took most of a phone core (LAN copies held near 15 MB/s), so they are
+    /// brought up to date at most every VIEWS_EVERY while a copy moves.
+    pub views_at: Option<std::time::Instant>,
     /// Answered once the thread has closed the store (shutdown).
     stopped: Option<Sender<()>>,
 }
+
+/// Friends' compile-time test switches this core was built with (test builds only; tools/release.sh refuses them), so
+/// a build that has one says so in its log at every start, whichever platform it runs on.
+fn compiled_test_switches() -> Vec<&'static str> {
+    [
+        ("SZFRIENDS_TEST_INTERNET_ONLY", option_env!("SZFRIENDS_TEST_INTERNET_ONLY")),
+        ("SZFRIENDS_TEST_BLUETOOTH_ONLY", option_env!("SZFRIENDS_TEST_BLUETOOTH_ONLY")),
+        ("SZFRIENDS_TEST_STACK_LOG", option_env!("SZFRIENDS_TEST_STACK_LOG")),
+        ("SZFRIENDS_TEST_SCTP", option_env!("SZFRIENDS_TEST_SCTP")),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|_| name))
+    .collect()
+}
+
+/// How often the views are brought up to date at most (`State::views_at`).
+const VIEWS_EVERY: Duration = Duration::from_millis(100);
 
 fn run(mut state: State, inbox: Receiver<Input>) {
     #[cfg(feature = "online")]
@@ -411,7 +412,11 @@ fn run(mut state: State, inbox: Receiver<Input>) {
     state.start_nearby();
     let mut later = std::collections::VecDeque::new();
     loop {
-        let wait = state.next_wakeup().min(Duration::from_millis(250));
+        let mut wait = state.next_wakeup().min(Duration::from_millis(250));
+        if state.dirty {
+            let since = state.views_at.map_or(VIEWS_EVERY, |at| at.elapsed());
+            wait = wait.min(VIEWS_EVERY.saturating_sub(since));
+        }
         let next = match later.pop_front() {
             Some(input) => Ok(input),
             None => inbox.recv_timeout(wait),
@@ -443,12 +448,16 @@ fn run(mut state: State, inbox: Receiver<Input>) {
         }
         state.service_sessions();
         state.notify_pass(state.dirty);
-        if state.dirty {
+        // Only while a copy moves; otherwise every change shows at once. (The 40 s stall once blamed on the throttle
+        // in szfriends-interop's pulls test was the friend's Get again slot, held for a minute after a serve by
+        // blocks: AgainServer::finished_serving. The throttle only moved the timing that let the friend serve.)
+        let moving = state.sessions.moving();
+        if state.dirty && (!moving || state.views_at.is_none_or(|at| at.elapsed() >= VIEWS_EVERY)) {
             state.dirty = false;
+            state.views_at = Some(std::time::Instant::now());
             state.schedule_sync_capture();
             state.update_views();
         }
-        let moving = state.sessions.moving();
         state.busy.store(moving, Ordering::SeqCst);
     }
     // The store is closed before shutdown is answered, so whoever waited may reopen or remove it at once.

@@ -12,7 +12,7 @@ use szfriends_core::session::lanes::LaneRequest;
 use szfriends_core::store::{BlockPart, StoreError, TransferRecord};
 use szfriends_core::transfer::scheduler::Action;
 use szfriends_core::transfer::slices::SliceSend;
-use szfriends_core::transfer::{compress, frames, BlockServe, ServeError};
+use szfriends_core::transfer::{compress, frames, BlockServe, ReadAhead, ServeError};
 use szfriends_core::wire::{tag, CloseReason, Frame, FrameType, RouteMethod};
 
 use super::{hex, unhex, State};
@@ -24,12 +24,19 @@ const BULK_DEPTH: usize = 4;
 /// Many small parts (small files) queue by bytes, up to this many frames: a burst fills the other side's reads.
 const BULK_SMALL_FRAMES: usize = 64;
 
-/// Room for another part: fewer than four frames queued, or more but all of them small.
-pub(crate) fn bulk_has_room(channel: &szfriends_core::session::SecureChannel) -> bool {
+/// On a LAN or direct Wi-Fi link: parts queued ahead of the link. Four held a phone's sending near 20 MB/s, since the
+/// service loop refills the queue once per pass; thirty-two (about 2 MB) are more than the link's 1 MiB in flight
+/// (`sessions.rs`), so one pass leaves both full. A message never waits behind them: it goes ahead of the queue.
+const BULK_DEPTH_FAST: usize = 32;
+
+/// Room for another part: fewer than four frames queued (sixteen on a LAN or direct Wi-Fi link), or more but all of
+/// them small.
+pub(crate) fn bulk_has_room(channel: &szfriends_core::session::SecureChannel, route: RouteMethod) -> bool {
+    let depth = if matches!(route, RouteMethod::Lan | RouteMethod::PeerToPeerWifi) { BULK_DEPTH_FAST } else { BULK_DEPTH };
     let frames = channel.queued_frames().1;
-    frames < BULK_DEPTH
+    frames < depth
         || (frames < BULK_SMALL_FRAMES
-            && channel.queued_bulk_bytes() < BULK_DEPTH * szfriends_core::wire::consts::PART_BYTES_MAX)
+            && channel.queued_bulk_bytes() < depth * szfriends_core::wire::consts::PART_BYTES_MAX)
 }
 /// The serve's own window; the scheduler sizes what each lane holds (2 × rate × round trip), within § 3's limits.
 const WINDOW_BYTES: u64 = 64 << 20;
@@ -38,7 +45,6 @@ const WINDOW_BYTES: u64 = 64 << 20;
 #[derive(Debug)]
 pub struct BlockSend {
     pub serve: BlockServe,
-    pub record: TransferRecord,
     /// Each lane's parts not yet handed to its channel: (block, part, the block's last part).
     pub lanes: HashMap<u64, VecDeque<(u32, Frame, bool)>>,
     /// The receiver has the leaves (a HAVE came back): parts may go on lanes, which could overtake HASHES on the
@@ -50,6 +56,8 @@ pub struct BlockSend {
     /// Pieces acknowledged, and the checked blocks slices are cut from (ADR 0018 § 3; the scheduler's units are
     /// slices).
     pub slices: SliceSend,
+    /// The blocks the scheduler places next, read and checked on a thread of their own (`blocks_parts.rs`).
+    pub reader: ReadAhead,
 }
 
 /// A receiver reports the pieces that arrived at least every 256 KiB of parts (after every part on Bluetooth).
@@ -179,7 +187,8 @@ impl State {
         }
         let session = self.sessions.map.get_mut(&id)?;
         session.expecting.insert(hex(&wire), format!("done:{offer}"));
-        let send = BlockSend { serve, record, lanes: HashMap::new(), lanes_ok: false, leaves_lane, slices: slice_send };
+        let reader = ReadAhead::new(record.staged_path.clone(), geometry);
+        let send = BlockSend { serve, lanes: HashMap::new(), lanes_ok: false, leaves_lane, slices: slice_send, reader };
         session.block_senders.insert(offer.to_owned(), send);
         Some(true)
     }
@@ -342,7 +351,7 @@ impl State {
 
     /// Every file this session's group sends by blocks: the scheduler (WP2) hears the lanes, the transfers and the
     /// time, and says which lane carries which block; each block is read through its leaf check and cut into its
-    /// lane's parts (16 KiB on Bluetooth), which go out while the lane's queue is shallow. Lanes it asks for are dialed
+    /// lane's parts (4 KiB on Bluetooth), which go out while the lane's queue is shallow. Lanes it asks for are dialed
     /// (`lanes.rs`), lanes it gives up on closed.
     pub(crate) fn pump_blocks(&mut self, head: u64) {
         let route = match self.sessions.map.get(&head) {
@@ -368,7 +377,15 @@ impl State {
                         queue.retain(|(b, _, _)| *b != block);
                     }
                 }
-                Action::Lane(LaneRequest::Open { route }) => self.open_lane(head, route),
+                // Another interface beside a degraded lane: this helper dials the route (its LAN adapter picks the
+                // address); a second connection there still helps a lossy path.
+                Action::Lane(LaneRequest::Open { route } | LaneRequest::OpenBeside { route, .. }) => {
+                    if !self.open_lane(head, route) {
+                        if let Some(schedule) = self.sessions.groups.schedules.get_mut(&head) {
+                            schedule.scheduler.lane_refused(route); // a trial does not wait for it
+                        }
+                    }
+                }
                 Action::Lane(LaneRequest::Close { lane }) => {
                     if lane != head {
                         self.close(lane, CloseReason::Normal);
@@ -386,7 +403,9 @@ impl State {
                         .sessions
                         .map
                         .get(&lane)
-                        .is_some_and(|s| s.channel.is_established() && bulk_has_room(&s.channel));
+                        .is_some_and(|s| {
+                            s.channel.is_established() && bulk_has_room(&s.channel, s.meta.race_route(&s.channel))
+                        });
                     if !room {
                         break;
                     }
@@ -415,6 +434,7 @@ impl State {
         for &lane in &lanes {
             self.flush_writes(lane);
         }
+        self.read_ahead(head);
     }
 
     /// The scheduler gave `slice` of `transfer` to `lane`: its block read and checked against its leaf (once, kept for
@@ -438,9 +458,10 @@ impl State {
         let geometry = *send.serve.geometry();
         let block = send.slices.block_of_unit(&geometry, slice);
         if send.slices.cached(block).is_none() {
-            let checked = match self.store.read_outgoing_block(&send.record, &geometry, block) {
-                Ok(data) => send.serve.check_block(block, &data).map(|()| data),
-                Err(_) => Err(ServeError::Changed),
+            // Read and checked ahead on the reader's thread, as a rule; here when it was not asked for.
+            let checked = match send.serve.leaf(block) {
+                Some(leaf) => send.reader.take(block, &leaf),
+                None => Err(ServeError::Changed),
             };
             let Ok(data) = checked else {
                 if let Some(s) = self.sessions.map.get_mut(&head) {

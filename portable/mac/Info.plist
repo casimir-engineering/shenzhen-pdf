@@ -64,6 +64,27 @@
 				<string>svg</string>
 				<string>svgz</string>
 				<string>png</string>
+				<string>raw</string>
+				<string>raw10</string>
+				<string>cr2</string>
+				<string>cr3</string>
+				<string>crw</string>
+				<string>nef</string>
+				<string>nrw</string>
+				<string>arw</string>
+				<string>sr2</string>
+				<string>srf</string>
+				<string>orf</string>
+				<string>raf</string>
+				<string>rw2</string>
+				<string>rwl</string>
+				<string>pef</string>
+				<string>dng</string>
+				<string>srw</string>
+				<string>3fr</string>
+				<string>fff</string>
+				<string>iiq</string>
+				<string>x3f</string>
 				<string>jpg</string>
 				<string>jpeg</string>
 				<string>jpe</string>
@@ -85,6 +106,9 @@
 				<string>ppm</string>
 				<string>pfm</string>
 				<string>psd</string>
+				<string>heic</string>
+				<string>heif</string>
+				<string>webp</string>
 			</array>
 			<key>CFBundleTypeName</key>
 			<string>Document</string>
@@ -207,7 +231,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>26.11.19</string>
+	<string>26.11.29</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -254,6 +278,6 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>SZFReleaseTag</key>
-	<string>26.11.19-1</string>
+	<string>26.11.29-1</string>
 </dict>
 </plist>

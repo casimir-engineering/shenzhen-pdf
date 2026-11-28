@@ -27,6 +27,11 @@ struct Current {
     sent: usize,
 }
 
+/// What a computer serving a Get or a copy to another of the person's computers may have sent and not yet seen in a
+/// HAVE: 32 MiB, so the asker's own cap is what bounds a copy. At 8 MiB a phone's LAN copy waited on HAVEs whenever
+/// they took longer than a third of a second to come back, at under 20 MB/s.
+pub const SERVE_WINDOW_BYTES: u64 = 32 << 20;
+
 #[derive(Debug)]
 pub struct BlockServe {
     id: Vec<u8>,
@@ -56,6 +61,11 @@ impl BlockServe {
             part_bytes: part_bytes.clamp(1, PART_BYTES_MAX),
             window_bytes: window,
         }
+    }
+
+    /// Block `block`'s leaf, what a read of it must match.
+    pub fn leaf(&self, block: u32) -> Option<Leaf> {
+        self.leaves.get(block as usize).copied()
     }
 
     pub fn geometry(&self) -> &Geometry {
@@ -111,7 +121,7 @@ impl BlockServe {
     }
 
     /// The part size for the parts cut from now on: each lane cuts its blocks at its own route's size (ADR 0018
-    /// § 9.8: 16 KiB on Bluetooth).
+    /// § 9.8: 4 KiB on the Rust helper's Bluetooth).
     pub fn set_part_bytes(&mut self, part_bytes: usize) {
         self.part_bytes = part_bytes.clamp(1, PART_BYTES_MAX);
     }
@@ -162,6 +172,19 @@ impl BlockServe {
     /// The block `next_block` named, as read from the snapshot.
     pub fn load_block(&mut self, block: u32, data: Vec<u8>) -> Result<(), ServeError> {
         if data.len() != self.geometry.span(block).1 || tree::leaf(block, &data) != self.leaves[block as usize] {
+            return Err(ServeError::Changed);
+        }
+        self.load_checked(block, data)
+    }
+
+    /// The blocks `next_block` will name after the current one, lowest first, at most `count`: what to read ahead.
+    pub fn upcoming(&self, count: usize) -> Vec<u32> {
+        self.queue.iter().take(count).copied().collect()
+    }
+
+    /// As [`BlockServe::load_block`], for data already checked against [`BlockServe::leaf`] (read ahead, `ReadAhead`).
+    pub fn load_checked(&mut self, block: u32, data: Vec<u8>) -> Result<(), ServeError> {
+        if data.len() != self.geometry.span(block).1 {
             return Err(ServeError::Changed);
         }
         self.queue.remove(&block);

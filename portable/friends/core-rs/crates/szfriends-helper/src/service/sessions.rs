@@ -20,7 +20,7 @@ use crate::log;
 
 pub struct Session {
     pub channel: SecureChannel,
-    link: Link,
+    pub(super) link: Link,
     pub conversation: Option<String>,
     pub senders: HashMap<String, Outgoing>,
     pub receivers: HashMap<String, ChunkReceiver>,
@@ -108,6 +108,14 @@ pub fn is_request_answer(entry: &OutboxEntry) -> bool {
     payload.get("transfer_id").is_none() && matches!(payload["frame"].as_str(), Some("accept" | "decline" | "cancel"))
 }
 
+/// A quarter of a Bluetooth link's in-flight budget: 8 KiB handed to the link and not yet written, so a message
+/// queued now waits behind at most one 4 KiB part there (`lanes.rs`; a second, with its framing, does not fit) and
+/// what the link's pace lets the stack hold (`radio_pace.rs`), a tenth of a second or so at 90 KB/s.
+const BLUETOOTH_WRITE_SIZE: usize = 2 * 1024;
+/// One write on a LAN or direct Wi-Fi link until its rate is measured; four of them are its in-flight budget, which
+/// then holds a tenth of a second of the link's writes, 256 KiB to 1 MiB (`write_rate.rs`).
+const FAST_WRITE_SIZE: usize = 256 * 1024;
+
 impl State {
     /// A session id handed out before its channel existed (the key policy names its session).
     pub(super) fn reserve_session_id(&mut self) -> u64 {
@@ -124,12 +132,38 @@ impl State {
         meta: LinkMeta,
     ) -> Option<u64> {
         let mut channel = channel;
-        let capabilities = self.session_capabilities;
-        channel.set_config(szfriends_core::session::ChannelConfig { capabilities, ..Default::default() });
-        let rate = self.route_rates.get(&meta.dialed_route).copied();
-        let silence = self.route_silence.clone().map(|path| (path, super::route_name(meta.dialed_route).to_owned()));
-        let emulated = (rate.is_some() || silence.is_some()).then_some((rate, silence));
-        let link = match Link::start(id, stream, self.input.clone(), Input::Link, emulated) {
+        let capabilities = self.session_capabilities | self.direct_wifi_capability();
+        // Bluetooth keeps 8 KiB in the link's hands, paced to the radio there, so a HAVE or an ask queued now waits
+        // behind a tenth of a second of file data, not the seconds an Android phone's stack would hold. A LAN or
+        // direct Wi-Fi link keeps a tenth of a second of its measured rate, 256 KiB to 1 MiB (1 MiB is 45 ms at
+        // 24 MB/s: a phone's kernel buffer holds only some 10 ms of its Wi-Fi, and with 256 KiB the link went idle
+        // whenever the service's thread was late for one pass; at 1 MB/s it kept a message a second behind).
+        let preferred_write_size = match meta.dialed_route {
+            szfriends_core::wire::RouteMethod::Bluetooth => BLUETOOTH_WRITE_SIZE,
+            szfriends_core::wire::RouteMethod::Lan | szfriends_core::wire::RouteMethod::PeerToPeerWifi => {
+                FAST_WRITE_SIZE
+            }
+            _ => szfriends_core::session::ChannelConfig::default().preferred_write_size,
+        };
+        channel.set_config(szfriends_core::session::ChannelConfig {
+            capabilities,
+            preferred_write_size,
+            ..Default::default()
+        });
+        let route = meta.dialed_route;
+        let emulated = super::link::Emulated {
+            rate: self.route_rates.get(&route).copied(),
+            silence: self.route_silence.clone().map(|path| (path, super::route_name(route).to_owned())),
+            buffer: self.route_buffers.get(&route).copied(),
+            delay: self.route_delays.get(&route).map(|ms| std::time::Duration::from_secs_f64(ms / 1e3)),
+        };
+        let emulated = (emulated.rate.is_some() || emulated.silence.is_some()).then_some(emulated);
+        let mut meta = meta;
+        meta.tcp_fd = stream.tcp_fd();
+        let bluetooth = route == szfriends_core::wire::RouteMethod::Bluetooth;
+        let fast =
+            matches!(route, szfriends_core::wire::RouteMethod::Lan | szfriends_core::wire::RouteMethod::PeerToPeerWifi);
+        let link = match Link::start(id, stream, self.input.clone(), Input::Link, emulated, (bluetooth, fast)) {
             Ok(link) => link,
             Err(error) => {
                 log!("session link: {error}");
@@ -173,6 +207,9 @@ impl State {
             }
             LinkEvent::Written(id) => {
                 if let Some(s) = self.sessions.map.get_mut(&id) {
+                    if let Some(size) = s.link.write_size() {
+                        s.channel.set_preferred_write_size(size);
+                    }
                     s.channel.write_completed(now);
                 }
                 self.lane_written(id, false);
@@ -207,12 +244,14 @@ impl State {
             s.channel.handle_timeout(now);
         }
         while let Some(s) = self.sessions.map.get_mut(&id) {
-            while let Some(write) = (!batched).then(|| s.channel.poll_transmit()).flatten() {
-                s.link.write(write.bytes);
+            while let Some(write) = (!batched).then(|| s.channel.poll_write()).flatten() {
+                s.link.write(write);
             }
             let Some(event) = s.channel.poll_event() else { break };
             if let Event::Frame(frame) = &event {
                 super::meter::count(&self.meter, frame, s.meta.race_route(&s.channel));
+                // The pieces a HAVE names crossed this session's link: a Bluetooth link paces itself by them.
+                s.link.acknowledged(super::radio_pace::have_bytes(frame));
             }
             match event {
                 Event::Established => self.went_live(id),
@@ -244,8 +283,8 @@ impl State {
         }
         self.trace_transfers(id);
         let Some(s) = self.sessions.map.get_mut(&id) else { return };
-        while let Some(write) = s.channel.poll_transmit() {
-            s.link.write(write.bytes);
+        while let Some(write) = s.channel.poll_write() {
+            s.link.write(write);
         }
         if s.channel.is_closed() && !s.finished {
             s.finished = true;
@@ -288,8 +327,8 @@ impl State {
     /// Hands a session's queued writes to its link now (parts a group's first session queued on a lane).
     pub(crate) fn flush_writes(&mut self, id: u64) {
         let Some(s) = self.sessions.map.get_mut(&id) else { return };
-        while let Some(write) = s.channel.poll_transmit() {
-            s.link.write(write.bytes);
+        while let Some(write) = s.channel.poll_write() {
+            s.link.write(write);
         }
     }
 
@@ -382,6 +421,8 @@ impl State {
     pub fn tick(&mut self) {
         self.nearby_tick();
         self.boost_tick();
+        self.direct_wifi_tick();
+        self.lane_health_tick();
         self.reconsider_pulls();
         self.serving_tick();
         self.join_tick(unix_now());

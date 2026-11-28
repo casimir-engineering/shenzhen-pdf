@@ -3,7 +3,8 @@
 //!
 //! The channel is sans-IO: it never touches a socket, a thread or a clock. Its driver feeds it the bytes the route
 //! delivered ([`SecureChannel::receive`]) and the time ([`SecureChannel::handle_timeout`] at
-//! [`SecureChannel::poll_timeout`]), writes what [`SecureChannel::poll_transmit`] hands out in order, reports each
+//! [`SecureChannel::poll_timeout`]), writes what [`SecureChannel::poll_transmit`] (or [`SecureChannel::poll_write`],
+//! sealing on its writer's thread) hands out in order, reports each
 //! write done ([`SecureChannel::write_completed`]), and reads [`Event`]s. The same state machine then runs over TCP,
 //! L2CAP, a data channel or a test's memory pipe, and every timer is testable without waiting. It mirrors
 //! `SZFriendsSecureChannel` rule for rule, and the transcripts the helper exports (`objc-session.json`) replay through
@@ -30,7 +31,9 @@ use szfriends_wire::consts;
 use szfriends_wire::{Fields, Frame};
 use zeroize::Zeroizing;
 
-pub use channel::{HandshakeOptions, ListenerHooks, ProfileDecision, RemoteKeyPolicy, SecureChannel, Transmit};
+pub use channel::{
+    HandshakeOptions, LinkWrite, ListenerHooks, ProfileDecision, RemoteKeyPolicy, SecureChannel, Transmit,
+};
 pub use chunk::{
     chunk_bytes_for_route, send_window_for_route, transfer_liveness, ChunkReceiver, ChunkSender, FlowError,
 };
@@ -205,18 +208,21 @@ pub type PublicProfile = Fields;
 /// Time since an arbitrary origin that keeps counting while the device sleeps: `CLOCK_BOOTTIME` on Linux and
 /// Android, `CLOCK_MONOTONIC` on Apple systems (which counts sleep there), the performance counter on Windows.
 /// The capability bits this build sets in its handshakes (ADR 0018 § 1): none without fast transfers; with them, bit 0,
-/// bit 1 where this processor has hardware AES (§ 9.2), bit 3, pieces (§ 3), and the compressed parts it reads (§ 9.4):
-/// bit 2 (zstd) and bit 4 (LZ4), or bit 4 alone on Android. A test home plays a
-/// peer without AES lanes or compression with `SZFRIENDS_TEST_AES_LANES=0` or `SZFRIENDS_TEST_COMPRESSED_PARTS=0`:
-/// the helper and the interop peer read them and clear those bits in [`ChannelConfig::capabilities`].
+/// bit 8 (Friends protocol 2, ADR 0024), bits 1 and 7 where this processor has hardware AES (§ 9.2), bit 3, pieces
+/// (§ 3), and the compressed parts it reads (§ 9.4): bit 2 (zstd) and bit 4 (LZ4), or bit 4 alone on Android. A test home plays a peer without AES lanes, AES
+/// sessions or compression with `SZFRIENDS_TEST_AES_LANES=0`, `SZFRIENDS_TEST_AES_SESSION=0` or
+/// `SZFRIENDS_TEST_COMPRESSED_PARTS=0`: the helper and the interop peer read them and clear those bits in
+/// [`ChannelConfig::capabilities`].
 pub fn local_capabilities(fast_transfers: bool) -> u32 {
     if !fast_transfers {
         return 0;
     }
-    let mut bits =
-        consts::CAPABILITY_FAST_TRANSFERS | consts::CAPABILITY_PIECES | crate::transfer::compress::capabilities();
+    let mut bits = consts::CAPABILITY_FAST_TRANSFERS
+        | consts::CAPABILITY_PIECES
+        | consts::CAPABILITY_PROTOCOL_2
+        | crate::transfer::compress::capabilities();
     if szfriends_crypto::noise::hardware_aes() {
-        bits |= consts::CAPABILITY_AES_LANES;
+        bits |= consts::CAPABILITY_AES_LANES | consts::CAPABILITY_AES_SESSION;
     }
     bits
 }

@@ -22,6 +22,7 @@ them is a bug; decide which and fix it in the same change.
 - [Devices](#devices)
 - [Notifications](#notifications)
 - [Fast transfers](#fast-transfers)
+- [Friends protocol 1 and 2](#friends-protocol-1-and-2)
 - [Static strings](#static-strings)
 - [Limits](#limits)
 - [Schemas](#schemas)
@@ -145,8 +146,10 @@ the client then starts its own helper. `szfriends-contract::pipe` and `szfriends
 
 - **Spawn.** While Friends is enabled in an app, the app calls `szfriends_spawn_helper()` once from a background
   queue at launch, never waiting for it: it tries the socket and spawns the embedded helper only when nothing
-  answers (ADR 0002's connect-or-spawn). The app then connects from its main loop. If that connection fails
-  because nothing listens, the client library spawns again and retries with jittered backoff (first retry 50 ms,
+  answers (ADR 0002's connect-or-spawn). ShenzhenPDF instead waits for its first frame and, as it attaches, calls
+  `szfriends_replace_refused_helper()`, which spawns only in place of a listener the signing policy refuses and
+  otherwise leaves the spawn to the connection. The app then connects from its main loop. If that connection fails
+  because nothing listens, the client library spawns (again) and retries with jittered backoff (first retry 50 ms,
   doubling, capped at 2 s). Any number of windows and apps may spawn at once; the lock makes it safe.
 - **Prompts.** Starting Nearby can show the Local Network and Bluetooth permission prompts, which must never
   appear at launch for someone who has not opened Friends. The helper starts Nearby only after a client sends
@@ -326,7 +329,7 @@ composer on the reply already shows the sent message. Field types are in § Sche
 | `deny_join` | `join_id` | Turn it away, or withdraw a code shown (§ Joining) |
 | `revoke_device` | `device_id` | Remove another computer from this profile, after the action's confirmation (§ Devices) |
 | `rename_device` | `name` | The name this computer has in Your computers on every computer of the profile (§ Devices) |
-| `fetch_from_device` | `transfer_id` | Copy here a file another of the person's computers holds (Get, § Devices) |
+| `fetch_from_device` | `transfer_id` | Copy here a file another of the person's computers holds (Download here, § Devices) |
 | `fetch_from_friend` | `transfer_id` | Get a file a friend sent again, from that friend, when none of the person's computers has it anymore (Get again, § Getting a file again; helper capability `files.again`) |
 | `boost_transfer` | `transfer_id` | Go faster on a transfer's Wi-Fi Direct question (§ Fast transfers; client capability `transfers.boost`). `stale` once the question is gone |
 | `skip_boost` | `transfer_id` | Not now on that question: it goes, and is never asked again for that transfer. `stale` once the question is gone |
@@ -704,10 +707,10 @@ One friend's history and composer, or the request card for a pending request.
   before the file is accepted (§ Thumbnails). `null` means there is none, and views draw the type's icon themselves
   from `file.type_identifier`, or from `file.extension` when a toolkit has no use for the identifier.
 - `highlight_item_id` names the message to scroll to and highlight after a search or a citation.
-- A file another of the person's computers holds is a transfer in state `on_device` with Get, then `fetching`
-  (§ Devices). The conversation `you` is the person's own (§ Devices, You). A file no longer where it was saved is
-  `missing`, and a friend's file can then be fetched from that friend again (`fetching`, or `gone` when they no
-  longer have it; § Getting a file again).
+- A file another of the person's computers holds is a transfer in state `on_device` with Download here, then
+  `fetching` (§ Devices). The conversation `you` is the person's own (§ Devices, You). A file no longer where it was
+  saved is `missing`, and a friend's file can then be fetched from that friend again (`fetching`, or `gone` when they
+  no longer have it; § Getting a file again).
 - `request` replaces history and composer while a request is pending: the comparison code both screens show,
   with Accept, Decline and Block (incoming, Block destructive and armed), or Cancel request (outgoing).
   `comparison_code` is `null` when no session has derived one yet; `code_prompt` then says when it will be
@@ -852,12 +855,16 @@ The new computer's side of joining a person's existing profile, with the helper 
   the globe), the globe in the offline colour for `connecting`, a hollow dot crossed out for `offline` and nothing for
   `none` or a kind they do not know, with `label` as its tooltip; both views draw the same shapes.
 - **Route order.** Helpers dial and keep routes in one order: `lan`, `p2p_wifi`, `internet`, `bluetooth`, `relay`.
-  A transfer never costs the device its Internet connection without the person's word: `p2p_wifi` is used only where
-  the device stays on its Wi-Fi network at the same time (AWDL on Macs and iPhones; a Mac wakes AWDL only while it is
-  on no network or a transfer wants a direct Wi-Fi lane, [ADR 0021](docs/adr/0021-peer-to-peer-wifi-on-demand.md)).
-  Anywhere else, or when unsure, it is skipped and the next route carries the session; friends' files and a profile's own devices alike. The one
-  exception is the Wi-Fi Direct boost (§ Fast transfers): the person says Go faster on the transfer, the device leaves
-  its Wi-Fi for that transfer only and rejoins it by itself afterwards. The relay is the last resort
+  Direct Wi-Fi (`p2p_wifi`, and the Wi-Fi Direct boost of § Fast transfers) follows the owner's rule
+  ([ADR 0022](docs/adr/0022-direct-wifi-only-off-wifi.md)): only when **neither** device is on a Wi-Fi network, or the
+  one that is is a phone running Shenzhen 3D that stays online over mobile data. Staying on the Wi-Fi network beside
+  the direct link does not count: that shares the radio, which slows the network it sits beside. Each side says how it
+  is in its handshake (capability bit 6, read afresh for every session and lane) and in BOOST's Abilities (bit 4); a
+  session or lane on `p2p_wifi` closes as soon as it is up unless both handshakes set the bit, and a side that never
+  sets it (a Friends protocol 1 helper, § Friends protocol 1 and 2) never gets direct Wi-Fi. A Mac wakes AWDL exactly while it is on no Wi-Fi
+  network. Direct Wi-Fi is never added beside a LAN for speed. Anywhere else, or when unsure, it is skipped and the
+  next route carries the session; friends' files and a profile's own devices alike. No device leaves its network
+  silently: a phone that would leave its Wi-Fi for a boost asks first and rejoins it by itself afterwards. The relay is the last resort
   ([ADR 0020](docs/adr/0020-relay-last-resort.md)): it carries a file only when no other route works; while it does,
   helpers keep trying every other route at most a second apart, and one that appears carries the file at once,
   `progress` going on from where it was; while another route works the relay carries nothing. Views need no change.
@@ -1256,14 +1263,17 @@ your computers" and `details_available` false, no `request`, and a composer whos
 whose `note` is null unless something here has not reached every computer yet: "What you send here reaches your other
 computers when ShenzhenPDF, Shenzhen Files or Shenzhen 3D is open on them." `send_message` and `send_files` to `you`
 work as to a friend. A message's `status` is `queued` "Waiting for your other computers" until every computer has it,
-then `delivered` "On all your computers"; a file is `queued` ("Copies to your other computers when they connect"),
-`sending` ("Copying to your other computers · 40%") or `delivered` ("On all your computers"). Files in You copy to every
-computer whatever their size.
+then `delivered` "On all your computers"; a file is `queued` ("Shows on your other computers when they connect") until
+every other computer lists it, then `delivered` ("Ready to download on your other computers", with Open and Show),
+`sending` ("Copying to your other computers · 40%") while one of them downloads it, and `delivered` ("On all your
+computers") once every one has it. On the other computers a file in You is listed like any file another computer holds
+(§ Files another computer holds) and copies only after Download here ([ADR 0023](docs/adr/0023-download-here.md)).
 
-**Files another computer holds.** A file one of the person's other computers received is in the history here at once;
-files up to 25 MB copy here by themselves, and a larger one waits on the computer that has it: its transfer item has
-`state` `on_device`, `status_label` "On Raph’s Mac mini" and the action `fetch_from_device` ("Get", primary), sent with
-the item's `transfer_id` (`fixtures/snapshots/devices-conversation-mei-files.json`). After Get, `state` is `fetching`:
+**Files another computer holds.** A file one of the person's other computers received or sent (in You or to a friend)
+is in the history here at once, and waits on the computer that has it, whatever its size: nothing copies here by itself
+([ADR 0023](docs/adr/0023-download-here.md)). Its transfer item has `state` `on_device`, `status_label` "On Raph’s Mac
+mini" and the action `fetch_from_device` ("Download here", primary), sent with the item's `transfer_id`
+(`fixtures/snapshots/devices-conversation-mei-files.json`). After Download here, `state` is `fetching`:
 with `progress` and "Copying from Raph’s Mac mini · 25%" while it copies, together with `route`, the route of the
 session it comes by (§ Shared objects Route; views draw it as the conversation header's, its icon and "Nearby, on
 your network"), and through the relay a `route_note` with the time it takes ("Through the Friends relay, about 3 min"),
@@ -1272,9 +1282,9 @@ workstation is nearby with ShenzhenPDF, Shenzhen Files or Shenzhen 3D open" ("on
 capability `online`) while that computer is not connected; Cancel (`cancel_transfer`) stops it and the item returns to
 `on_device`. Once here it is `received` with its `path`, as any received file. A computer that no longer has a
 file's bytes (the person moved or deleted it there, or a file it sent is gone from where it was) stops counting as one
-that holds it on every computer, so no computer offers Get from it. Errors of `fetch_from_device`: `not_found` ("This
-file isn’t on your other computers anymore."), `not_allowed` when it is already here, `disk_full`. A file moved or
-deleted here is fetched the same way (§ Getting a file again).
+that holds it on every computer, so no computer offers Download here from it. Errors of `fetch_from_device`: `not_found`
+("This file isn’t on your other computers anymore."), `not_allowed` when it is already here, `disk_full`. A file moved
+or deleted here is fetched the same way (§ Getting a file again).
 
 **Deleting history on several computers.** `delete_history` deletes on every computer of the profile (ADR 0014,
 tombstones), so while the profile has two or more computers the words say so: Settings' `history.note` "Stored on all
@@ -1295,9 +1305,9 @@ published file is no longer where it was saved, at its size, has no `file.path`,
 where its bytes still are. The same holds for a file another computer received whose bytes no computer of the profile
 holds anymore. In order:
 
-1. Another of the person's computers holds it: `on_device`, "On Raph’s Mac mini" with Get (`fetch_from_device`),
-   exactly as a file that was never here (§ Devices). Get copies it into the folder received files go to. It never
-   copies by itself, whatever its size: the person moved or deleted it here.
+1. Another of the person's computers holds it: `on_device`, "On Raph’s Mac mini" with Download here
+   (`fetch_from_device`), exactly as a file that was never here (§ Devices). Download here copies it into the folder
+   received files go to; as every file, it never copies by itself.
 2. A friend sent it and none of the person's computers holds it: `state` `missing`, `status_label` "Moved or
    deleted", and the action `fetch_from_friend` ("Get again", primary), sent with the item's `transfer_id`, for a
    client with the capability `files.again` while that person is a friend. After Get again the item is `fetching`:
@@ -1317,9 +1327,9 @@ photos.zip, ZIP archive, 48.2 MB. Mei Lin doesn’t have this file anymore."
 
 **Errors of `fetch_from_friend`:** `not_found` ("This file isn’t in this chat anymore.") for an unknown transfer or one
 whose history was deleted; `not_allowed` when the file is on this computer already, another computer of the profile
-holds it (Get applies), it is not a file a friend sent this person, that person is not a friend now, or this computer
-was removed from the profile; `disk_full` when the file does not fit. A friend's helper without `files.again` never
-answers: the item stays `fetching` with the waiting words.
+holds it (Download here applies), it is not a file a friend sent this person, that person is not a friend now, or this
+computer was removed from the profile; `disk_full` when the file does not fit. A friend's helper without `files.again`
+never answers: the item stays `fetching` with the waiting words.
 
 ## Joining
 
@@ -1577,18 +1587,21 @@ client capability.
   (the sender no longer has it, or it changed), with today's words and Try again.
 - **Getting a file again and copies from the person's own computers** (§ Getting a file again, § Devices) resume from
   the blocks they already have in the same way: "Copying from Mei Lin · 90%" carries on at 90 %.
-- **Wi-Fi Direct boost** ([ADR 0019](docs/adr/0019-wifi-direct-boost.md)). When the two devices met only over
-  Bluetooth, are not on the same network and the file would take at least 20 s longer over Bluetooth, an Android phone
-  can host a direct Wi-Fi link that the other device joins. A device that would leave the Wi-Fi network that is its only
-  way online asks first, on the transfer, and only in views that declared `transfers.boost`: `route_note` is the
-  question ("Go faster? Mei isn’t on your Wi-Fi, so this is going over Bluetooth (about 12 min). Leave “HomeWiFi” for
-  about 1 min to connect to Mei directly. Your computer rejoins it by itself when it’s done.", catalog `transfer.boost.ask`;
-  phones that ask again with a system prompt add "Then choose Join.") and `actions` start with Go faster
+- **Wi-Fi Direct boost** ([ADR 0019](docs/adr/0019-wifi-direct-boost.md), under the rule of
+  [ADR 0022](docs/adr/0022-direct-wifi-only-off-wifi.md)). When the two devices met only over Bluetooth, are not on the
+  same network, each is on no Wi-Fi network or is a phone on mobile data, and the file would take at least 20 s longer
+  over Bluetooth, an Android phone can host a direct Wi-Fi link that the other device joins. A device that would leave
+  its Wi-Fi network (only a phone on mobile data can) asks first, on the transfer, and only in views that declared
+  `transfers.boost`: `route_note` is the question ("Go faster? Mei isn’t on your Wi-Fi, so this is going over Bluetooth
+  (about 12 min). Leave your Wi-Fi for about 1 min to connect to Mei directly. Your phone stays online over mobile data
+  and rejoins it by itself when it’s done.", catalog `transfer.boost.ask.mobile`; phones that ask again with a system
+  prompt add "Then choose Join.") and `actions` start with Go faster
   (`boost_transfer`, primary) and Not now (`skip_boost`, secondary) before Cancel. Views show them as any action and
   note. Not now is final for that transfer. Afterwards `route_note` says what happens: "Connecting directly to Mei…",
   "Going directly over Wi-Fi. Your computer rejoins “HomeWiFi” when it’s done." (or, on a device that stays online another
   way, that it does), "Rejoining “HomeWiFi”…", and if it did not get back by itself "Your computer didn’t get back on
-  “HomeWiFi” by itself. Choose it in the Wi-Fi menu." A device that keeps its Wi-Fi on the link is never asked.
+  “HomeWiFi” by itself. Choose it in the Wi-Fi menu." A device on no Wi-Fi network, or a phone that stays on its
+  Wi-Fi beside the link, has nothing to leave and is never asked.
 
 ## Static strings
 
@@ -2812,6 +2825,35 @@ result.messages[].sent_at: string
 result.messages[].text: string
 result.truncated: bool
 ```
+
+## Friends protocol 1 and 2
+
+What two helpers speak to each other over a session, not this document's version (still 1.0) and not the host's
+protocol numbers (HOST-PROTOCOL.md). Views need no change for either: both speak the same frames at session minor 4;
+protocol 2 only adds handshake capability bits and one BOOST Abilities bit, so where a protocol 1 peer is involved
+the helper decides and the snapshot shows the result ([ADR 0024](docs/adr/0024-friends-protocol-1-and-2.md)).
+
+- **Friends protocol 1**: every release up to ShenzhenPDF and Shenzhen Files 26.11.19-1 and Shenzhen 3D 0.2.10 (tags
+  `pdf/26.11.19-1`, `files/26.11.19-1`, `3d/preview-0.2.10`). Its handshakes set none of capability bits 6, 7 and 8,
+  its sessions are ChaChaPoly throughout, it copies files between one person's computers by itself, it uses direct
+  Wi-Fi without the owner's rule, and its Rust helper names no pieces in the HAVEs of a copy or a pull.
+- **Friends protocol 2**: every helper since. Each handshake with fast transfers sets bit 8; a helper that sets it
+  also knows bits 6 and 7 and BOOST's Abilities bit 4, so a missing bit 6 or 7 from it means "not now" or "no
+  hardware AES". Logs name the peer's protocol on every session that comes up ("Friends protocol 2").
+
+Support for protocol 1 peers is removed after **2027-06-30**; until then a protocol 2 helper behaves with one as
+follows. Every path in the code that exists only for a protocol 1 peer carries the comment
+`FRIENDS-PROTOCOL-1: remove after 2027-06-30`.
+
+| Difference | Protocol 1 | Protocol 2 | A protocol 2 helper with a protocol 1 peer |
+|---|---|---|---|
+| Protocol marker | No bit 8 | Bit 8 in every handshake with fast transfers | Opens the session as usual and logs "Friends protocol 1" |
+| Session cipher (ADR 0018 § 9.2 (c)) | ChaChaPoly throughout | Bit 7 where the processor has hardware AES; when both set it, AES-256-GCM from each direction's second message | No bit 7 from the peer: ChaChaPoly throughout, as between two protocol 1 helpers |
+| Direct Wi-Fi rule (ADR 0022) | Direct Wi-Fi whenever a route offers it, on a Wi-Fi network too | Bit 6 while this device is on no Wi-Fi network, or is a phone on mobile data; a session or lane on `p2p_wifi` stays open only when both handshakes set it | Never direct Wi-Fi with it: a session or lane on `p2p_wifi` closes as soon as it is up (not counted as a failure; when this side dialled, that endpoint is left off direct Wi-Fi a while) and the next route carries the conversation and its files |
+| Wi-Fi Direct boost (ADR 0019, 0022) | BOOST without Abilities bit 4 | Bit 4 in PROPOSE and READY while the rule allows it here; a boost needs it from both | Declines its PROPOSE, and its READY to ours, as unsupported: the file stays on the route it had |
+| Piece HAVEs on Bluetooth copies (ADR 0018 § 3) | The Rust helper names no pieces for a copy or a pull (the Mac's helper always did) | Every helper names the pieces each PART completes, on Bluetooth, to a peer that sets bit 3 | Sends piece HAVEs to it (a protocol 1 peer sets bit 3 and reads Pieces); serving a copy to a protocol 1 Rust helper over Bluetooth, hears none within 1 s and leaves that link unpaced, as before the pace |
+| Bluetooth dial between a Mac and an Android phone | The Mac dials at once; the phone dials with 27-byte packets | The phone asks for full-size packets and the 2M PHY before the channel opens; the Mac waits 8 s for a phone whose last session here set bit 8 | A Mac dials a protocol 1 phone at once (its own dial is faster than that phone's); a protocol 2 phone and a protocol 1 Mac may both dial, and the race keeps one session |
+| Copies between one person's computers (ADR 0023) | A computer pulls files up to 25 MB, and You files of any size, by itself | Nothing copies until the person presses Download here on that computer | Serves every pull the protocol 1 computer makes, as before; pulls nothing from it until Download here. No bit: a copy is always the receiver's request |
 
 ## Changing this protocol
 

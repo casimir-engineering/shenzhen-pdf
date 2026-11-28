@@ -1,6 +1,7 @@
 // Secure channels: starting links, which link carries a conversation, and what happens when one ends (ADR 0001
 // § Session race, ADR 0004 § Hidden listeners, § Public visibility). Who may connect at all is +KeyPolicy.
 
+#import "service/discovery/SZFriendsDiscoveryInternal.h"
 #import "service/helper/nearby/SZFriendsNearbyDevices.h"
 #import "service/sync/SZFriendsAgain.h"
 #import "service/helper/nearby/SZFriendsNearbyJoin.h"
@@ -118,7 +119,32 @@
     if (link.closed) return;
     link.live = YES;
     link.liveAt = [NSDate date];
+    [self notePhoneDialsOfLink:link]; // whether a phone may be left to dial (+PhoneDials)
     if (link.dialKey != nil) [self.dialing removeObject:link.dialKey];
+    // The owner's rule (ADR 0022, +PeerToPeer): on peer-to-peer Wi-Fi only when both handshakes allow direct Wi-Fi. A
+    // boost's lane (the Mac dials it, always as a lane of its group) was judged by BOOST's Abilities instead.
+    BOOL boostLane = link.channel.isInitiator && link.laneHead != nil && [self boostingGroup:link.laneHead];
+    // FRIENDS-PROTOCOL-1: remove after 2027-06-30. Closes direct Wi-Fi a Friends protocol 1 peer dialled or answered
+    // (no bit 6).
+    if (link.raceRoute == SZFriendsRouteMethodPeerToPeerWiFi && !link.channel.directWiFiAllowed && !boostLane) {
+        SZFriendsHelperLog(@"%@ #%llu %@ on direct Wi-Fi closed: both devices must allow direct Wi-Fi (on no Wi-Fi "
+                           @"network, or a phone on mobile data)",
+                           link.lane ? @"lane" : @"session", (unsigned long long)link.traceID,
+                           [self traceWhoOfLink:link]);
+        // Not a failure (the person's backoff stays); the dialer leaves that endpoint off direct Wi-Fi for a while
+        // rather than dialing, handshaking and closing again on every pass (the racer, as in direct_wifi.rs).
+        link.ruleClosed = YES;
+        NSString *name = [self raceNameOfLink:link];
+        if (link.channel.isInitiator && link.laneHead == nil && link.endpointID != nil && name != nil) {
+            [self.coordinator.racer notePeerToPeerRefusedAtEndpoint:link.endpointID
+                                                             method:(SZFriendsDiscoveryMethod)link.discoveryMethod
+                                                     conversationID:name];
+            NSDate *end = self.coordinator.racer.nextBackoffEnd;
+            if (end != nil) [self scheduleReconsiderAfter:MAX(0, end.timeIntervalSinceNow)];
+        }
+        [link.channel closeWithReason:SZFriendsCloseReasonNormal]; // a lane leaves its group as it closes
+        return;
+    }
     [self armIdleCheckForLink:link];
     SZFriendsSecureChannel *channel = link.channel;
     if (channel.isInitiator && (link.purpose == SZFriendsLinkPurposeFriend ||
@@ -325,9 +351,14 @@
 
 - (void)adoptLink:(SZFriendsPeerLink *)link {
     NSString *conversationID = link.conversationID;
-    [self traceUpOfLink:link
-                   what:link.channel.fastTransfers ? @"carries the conversation, fast transfers"
-                                                   : @"carries the conversation"];
+    SZFriendsSecureChannel *channel = link.channel;
+    // FRIENDS-PROTOCOL-1: remove after 2027-06-30. A peer without bit 8 is logged as Friends protocol 1.
+    NSString *what = [NSString
+        stringWithFormat:@"carries the conversation%@, Friends protocol %d%@",
+                         channel.fastTransfers ? @", fast transfers" : @"",
+                         (channel.remoteCapabilities & SZFriendsCapabilityProtocol2) ? 2 : 1,
+                         channel.aesSession ? @", AES session" : @""];
+    [self traceUpOfLink:link what:what];
     self.activeLinks[conversationID] = link;
     link.adopted = YES;
     [self noteSuccessForConversation:conversationID];
@@ -430,7 +461,7 @@ static BOOL SZFriendsEndWasSupersededByPeer(NSError *error) {
         [self noteDialToEndpoint:link.endpointID method:link.discoveryMethod conversation:[self raceNameOfLink:link]
                        succeeded:NO];
     }
-    if (conversationID != nil && !link.probe && !link.superseded && SZFriendsEndCounts(error)) {
+    if (conversationID != nil && !link.probe && !link.superseded && !link.ruleClosed && SZFriendsEndCounts(error)) {
         if (link.live) [self noteEndOfLink:link];
         else if (link.channel.isInitiator) [self noteFailureForConversation:conversationID];
     }

@@ -2,8 +2,11 @@
 // document (in the background unless asked to the front), a picture of one of its windows, and a nudge that a
 // document's comments changed on disk.
 #import "SPDFMacAgentServer.h"
+#import "SPDFMacAnnotateAgents.h"
+#import "SPDFMacAnnotateSession.h"
 #import "SPDFMacBackgroundOpening.h"
 #import "SPDFMacDocumentVersionsIntegration.h"
+#import "SPDFMacFillSaving.h"
 #import "SPDFMacCollectionCompare.h"
 #import "SPDFMacMarkdownComments.h"
 #import "SPDFMacMarkdownDelegatePrivate.h"
@@ -130,7 +133,11 @@ static NSArray<NSString*>* HeadingPath(NSArray<NSString*>* titles, const std::ve
                 @"error" : @"ShenzhenPDF could not show a window for this document."});
         return;
     }
-    if (![Standard([self selectedTab].path) isEqualToString:Standard(path)]) {
+    // A .szpaint shows as the picture kept for it (SPDFAnnotateProjectForBackingPath).
+    NSString* shown = [self selectedTab].path;
+    if (SPDFAnnotateIsBackingPath(shown) && SPDFAnnotateProjectForBackingPath(shown))
+        shown = SPDFAnnotateProjectForBackingPath(shown);
+    if (![Standard(shown) isEqualToString:Standard(path)]) {
         reply(@{@"opened" : @NO, @"windowId" : @(_window.windowNumber), @"errorCode" : @"load-failed",
                 @"error" : @"The document did not open."});
         return;
@@ -190,7 +197,11 @@ static NSArray<NSString*>* HeadingPath(NSArray<NSString*>* titles, const std::ve
 - (void)agentFinishOpen:(NSDictionary*)request reply:(void (^)(NSDictionary*))reply deadline:(NSDate*)deadline
               navigated:(BOOL)navigated {
     NSString* path = request[@"path"];
-    if (![Standard([self selectedTab].path) isEqualToString:Standard(path)]) {
+    // A .szpaint shows as the picture kept for it (SPDFAnnotateProjectForBackingPath).
+    NSString* shown = [self selectedTab].path;
+    if (SPDFAnnotateIsBackingPath(shown) && SPDFAnnotateProjectForBackingPath(shown))
+        shown = SPDFAnnotateProjectForBackingPath(shown);
+    if (![Standard(shown) isEqualToString:Standard(path)]) {
         reply(@{@"opened" : @NO, @"errorCode" : @"failed",
                 @"error" : @"Another document was shown before this one finished opening."});
         return;
@@ -344,9 +355,19 @@ static NSArray<NSString*>* HeadingPath(NSArray<NSString*>* titles, const std::ve
 
 #pragma mark - Requests
 
-+ (void)agentServerHandleRequest:(NSDictionary*)request reply:(void (^)(NSDictionary*))reply {
++ (void)agentServerHandleRequest:(NSDictionary*)request reply:(void (^)(NSDictionary*))answer {
     NSString* command = request[@"command"];
     NSArray<ShenzhenMacDelegate*>* readers = SPDFMacAllWindowControllers();
+    // An edit saved a moment later (SPDFMacFillSaving.h) is in the file before an agent reads it, and before it hears
+    // back about an edit of its own.
+    for (ShenzhenMacDelegate* reader in readers) [reader fillWritePendingSave];
+    void (^reply)(NSDictionary*) = ^(NSDictionary* result) {
+      dispatch_block_t send = ^{
+        for (ShenzhenMacDelegate* reader in SPDFMacAllWindowControllers()) [reader fillWritePendingSave];
+        answer(result);
+      };
+      NSThread.isMainThread ? send() : dispatch_async(dispatch_get_main_queue(), send);
+    };
     BOOL quitting = !readers.count;
     for (ShenzhenMacDelegate* reader in readers) quitting |= !reader->_uiReady || !reader->_window;
     if ([command isEqual:@"state"]) {
@@ -366,6 +387,11 @@ static NSArray<NSString*>* HeadingPath(NSArray<NSString*>* titles, const std::ve
     }
     if ([command isEqual:@"close"]) {
         [self agentClose:request readers:readers reply:reply];
+        return;
+    }
+    if ([command isEqual:@"annotate"] || [command isEqual:@"canvas-new"]) {
+        if ([command isEqual:@"annotate"]) [self agentAnnotate:request readers:readers reply:reply];
+        else [self agentCanvasNew:request readers:readers reply:reply];
         return;
     }
     if ([command isEqual:@"watch-comments"]) {

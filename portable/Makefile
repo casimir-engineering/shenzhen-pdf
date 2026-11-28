@@ -67,8 +67,36 @@ CORE_DESTINATION_OBJ := $(BUILD)/spdf_destination.o
 # SVG images in Markdown, drawn by MuPDF (core/spdf_svg_image.h, used by mac/SPDFMacSVGImage.mm).
 CORE_SVG_IMAGE_OBJ := $(BUILD)/spdf_svg_image.o $(BUILD)/spdf_svg_font.o $(BUILD)/spdf_svg_font_subset.o \
 	$(BUILD)/spdf_cff_subset.o
+# Raw camera sensor frames shown as pictures (core/spdf_sensor_raw.h, installed by mac/SPDFMacSensorFrames.mm).
+CORE_SENSOR_RAW_OBJ := $(BUILD)/spdf_sensor_raw.o
+# Camera RAW photos shown as pictures (core/spdf_camera_raw.h; mac/SPDFMacCameraRaw.mm adds Core Image's decoder).
+CORE_CAMERA_RAW_OBJ := $(BUILD)/spdf_camera_raw.o
+# Text recognised in pictures and PDFs on macOS (core/spdf_picture_text.h, core/spdf_ocr_layer.h; mac/SPDFMacPictureText.mm).
+CORE_RECOGNIZED_TEXT_OBJ := $(BUILD)/spdf_picture_text.o $(BUILD)/spdf_ocr_layer.o
 CORE_OBJS := $(CORE_OBJ) $(CORE_SELECTION_OBJ) $(CORE_SELECTION_SUPPORT_OBJ) $(CORE_RECOLOR_OBJ) $(CORE_IMAGE_PROPERTIES_OBJ) \
-	$(CORE_PAGE_IMAGES_OBJ) $(CORE_LINK_OBJ) $(CORE_PROGRESSIVE_OBJ) $(CORE_DESTINATION_OBJ) $(CORE_SVG_IMAGE_OBJ)
+	$(CORE_PAGE_IMAGES_OBJ) $(CORE_LINK_OBJ) $(CORE_PROGRESSIVE_OBJ) $(CORE_DESTINATION_OBJ) $(CORE_SVG_IMAGE_OBJ) \
+	$(CORE_SENSOR_RAW_OBJ) $(CORE_CAMERA_RAW_OBJ) $(CORE_RECOGNIZED_TEXT_OBJ)
+# Fill & Sign: form fields, placed text, marks and signatures, pen lines and arrows, snapping (core/spdf_form.h,
+# core/spdf_fill_items.h, core/spdf_fill_ink.h, core/spdf_fill_snap.h; docs/plans/fill-and-sign.md). Nothing here runs
+# until a tab fills something in.
+CORE_FILL_OBJS := $(BUILD)/spdf_form.o $(BUILD)/spdf_form_original.o $(BUILD)/spdf_fill_items.o \
+	$(BUILD)/spdf_fill_signature.o $(BUILD)/spdf_fill_snap.o $(BUILD)/spdf_fill_snap_clean.o $(BUILD)/spdf_fill_snap_place.o \
+	$(BUILD)/spdf_fill_ink.o $(BUILD)/spdf_fill_ink_geometry.o
+CORE_OBJS += $(CORE_FILL_OBJS)
+# Annotate: the canvas model, its operations and their schema, pixels, shapes, text, files and the PDF page bridge
+# (core/spdf_paint.h; docs/plans/annotate.md). An archive, so a binary that never calls it links none of it. It reads
+# operations with cJSON, which goes in the archive too: the app and the probes that link Friends already load
+# Friends' cJSON.o, and ld64 loads every object before it searches an archive, so the archive's copy is pulled only
+# by binaries without Friends (a duplicate cJSON.o on one link line fails). Nothing here runs until Annotate is used.
+CORE_PAINT_NAMES := preview_layer pdf_warm doc groups pdf_layers ops schema schema_build history brush brush_tex brush_live brush_op fill shapes shapes_draw text transform \
+	file pdf pdf_pixels pdf_params pdf_write pdf_fill pdf_remove \
+	composite select layers objects objjson validate transform_ops doc_util history_apply canvas_ops pdf_live presets preview \
+	preview_dark live
+CORE_PAINT_OBJS := $(patsubst %,$(BUILD)/spdf_paint_%.o,$(CORE_PAINT_NAMES))
+CORE_PAINT_HDRS := core/spdf_paint.h core/spdf_paint_internal.h core/spdf_paint_handlers.h core/spdf_paint_model.h \
+	core/spdf_paint_brush_engine.h core/spdf_paint_pdf_internal.h
+CORE_PAINT_LIB := $(BUILD)/libspdf-paint.a
+CORE_OBJS += $(CORE_PAINT_LIB)
 YAML_SRC := core/spdf_yaml.c
 YAML_HDR := core/spdf_yaml.h
 YAML_OBJ := $(BUILD)/spdf_yaml.o
@@ -145,7 +173,7 @@ MAC_SWIFT_OBJ := $(MAC_APP_OBJ_DIR)/mac/SPDFMacVoiceTranscriber.swift.o
 MAC_SWIFT_LIB_DIRS = -L"$$(xcrun --show-sdk-path)/usr/lib/swift" \
 	-L"$$(dirname "$$(xcrun --find swiftc)")/../lib/swift/macosx"
 MAC_SWIFT_LINK = $(MAC_SWIFT_OBJ) $(MAC_SWIFT_LIB_DIRS) -Wl,-rpath,/usr/lib/swift -weak_framework Speech
-MAC_VERSION ?= 26.11.19
+MAC_VERSION ?= 26.11.29
 MAC_BUILD ?= 1
 # The release this app is, as people see it and the updater compares it (mac/Info.plist SZFReleaseTag, which
 # cut-release.sh sets). MAC_BUILD alone is not it: Friends changes raise MAC_BUILD between releases.
@@ -191,7 +219,7 @@ $(BUILD):
 
 $(CORE_OBJ): $(CORE_SRC) $(CORE_HDR) core/spdf_search_regex.h core/spdf_render_bitmap.h core/spdf_document_info.h core/spdf_translate_redact.h core/spdf_translate_write.h core/spdf_outline_write.h \
 		core/spdf_outline_read.h core/spdf_outline.h core/spdf_comment_read.h core/spdf_comment_review.h core/spdf_comment_dates.h \
-		core/spdf_core_document.h Makefile | $(BUILD)
+		core/spdf_core_document.h core/spdf_core_open_hooks.h core/spdf_fill_identity.h core/spdf_fill_items.h Makefile | $(BUILD)
 	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Icore -I$(MUPDF_DIR)/include -c "$(CORE_SRC)" -o "$(CORE_OBJ)"
 
 $(CORE_IMAGE_PROPERTIES_OBJ): core/spdf_image_properties.c core/spdf_image_properties.h Makefile | $(BUILD)
@@ -207,6 +235,48 @@ $(CORE_PROGRESSIVE_OBJ): core/spdf_progressive.c core/spdf_progressive.h core/sp
 	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
 
 $(CORE_DESTINATION_OBJ): core/spdf_destination.c core/spdf_destination.h core/spdf_core_document.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(BUILD)/spdf_picture_text.o: core/spdf_picture_text.c core/spdf_picture_text.h core/spdf_core_document.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(BUILD)/spdf_ocr_layer.o: core/spdf_ocr_layer.c core/spdf_ocr_layer.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(BUILD)/spdf_form.o $(BUILD)/spdf_form_original.o: $(BUILD)/%.o: core/%.c core/spdf_form.h core/spdf_form_internal.h \
+		core/spdf_core_document.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(BUILD)/spdf_fill_items.o $(BUILD)/spdf_fill_signature.o $(BUILD)/spdf_fill_ink.o: $(BUILD)/%.o: core/%.c \
+		core/spdf_fill_items.h core/spdf_fill_internal.h core/spdf_fill_identity.h core/spdf_fill_ink.h \
+		core/spdf_fill_ink_geometry.h core/spdf_core_document.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(BUILD)/spdf_fill_ink_geometry.o: core/spdf_fill_ink_geometry.c core/spdf_fill_ink_geometry.h core/spdf_fill_items.h \
+		Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -c $< -o "$@"
+
+$(BUILD)/spdf_fill_snap.o $(BUILD)/spdf_fill_snap_clean.o $(BUILD)/spdf_fill_snap_place.o: $(BUILD)/%.o: core/%.c \
+		core/spdf_fill_snap.h core/spdf_fill_snap_internal.h core/spdf_fill_items.h core/spdf_core_document.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(CORE_PAINT_OBJS): $(BUILD)/%.o: core/%.c $(CORE_PAINT_HDRS) core/spdf_fill_items.h core/spdf_fill_ink.h \
+		core/spdf_core_document.h ../ext/cjson/cJSON.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -I../ext/cjson \
+		-c $< -o "$@"
+
+# Compiled as Friends compiles it (friends/deps/deps.mk), under its own name so the two never collide.
+$(BUILD)/spdf_paint_cjson.o: ../ext/cjson/cJSON.c ../ext/cjson/cJSON.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -std=c99 -fvisibility=hidden -Wall -Wextra -I../ext/cjson -c $< -o "$@"
+
+$(CORE_PAINT_LIB): $(CORE_PAINT_OBJS) $(BUILD)/spdf_paint_cjson.o
+	rm -f "$@"
+	ar rcs "$@" $^
+
+$(CORE_SENSOR_RAW_OBJ): core/spdf_sensor_raw.c core/spdf_sensor_raw.h core/spdf_sensor_raw_stats.h core/spdf_core_document.h Makefile | $(BUILD)
+	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
+
+$(CORE_CAMERA_RAW_OBJ): core/spdf_camera_raw.c core/spdf_camera_raw.h core/spdf_core_document.h Makefile | $(BUILD)
 	clang $(PORTABLE_OPTFLAGS) $(MAC_TARGET_FLAGS) -Wall -Wextra -Werror -Icore -I$(MUPDF_DIR)/include -c $< -o "$@"
 
 $(BUILD)/spdf_svg_image.o: core/spdf_svg_image.c core/spdf_svg_image.h core/spdf_svg_font.h $(CORE_RECOLOR_HDR) Makefile | $(BUILD)
@@ -414,6 +484,7 @@ mac-reader-action-tests: | $(BUILD)
 # szpdf's commands that need no window (mac/SPDFMacSzpdfInternal.h), headless, with the Markdown engine they lay out
 # documents with. Opt-in, not run by the release (README.md § Opt-in checks).
 MAC_SZPDF_TEST_SRCS := mac/tests/SPDFMacSzpdfTests.mm mac/SPDFMacSzpdfHelp.mm mac/SPDFMacSzpdfArguments.mm \
+	mac/SPDFMacSzpdfAnnotateCommands.mm \
 	mac/SPDFMacSzpdfHeadingMatch.mm mac/SPDFMacSzpdfDocument.mm mac/SPDFMacSzpdfCheck.mm mac/SPDFMacSzpdfFeatures.mm \
 	mac/SPDFMacSzpdfChanges.mm mac/SPDFMacAgentComments.mm mac/SPDFMacMarkdownComments.mm \
 	mac/SPDFMacMarkdownCommentAnchors.mm mac/SPDFMacMarkdownPrinting.mm mac/SPDFMacMarkdownRouting.mm \
@@ -425,7 +496,7 @@ mac-szpdf-check: $(CORE_OBJS) $(MAC_MD4C_OBJ) $(MAC_GUMBO_OBJS) mupdf-libs | $(B
 # szpdf's channel to the running app (mac/SPDFMacAgentChannel.h). Opt-in, not run by the release (README.md § Opt-in
 # checks).
 mac-agent-channel-check: $(CORE_OBJS) mupdf-libs | $(BUILD)
-	clang++ $(MAC_TARGET_FLAGS) -std=c++17 -fobjc-arc -Wall -Wextra -Werror -Imac -Icore -I$(MUPDF_DIR)/include mac/tests/SPDFMacAgentChannelTests.mm mac/SPDFMacAgentChannel.mm mac/SPDFMacSzpdfArguments.mm mac/SPDFMacSzpdfHelp.mm mac/SPDFMacCommandLineTool.mm mac/SPDFMacAgentComments.mm mac/SPDFMacMarkdownComments.mm mac/SPDFMacAIFileTransaction.mm $(CORE_OBJS) $(MUPDF_LIBS) -framework Cocoa -lm -o "$(BUILD)/SPDFMacAgentChannelTests"
+	clang++ $(MAC_TARGET_FLAGS) -std=c++17 -fobjc-arc -Wall -Wextra -Werror -Imac -Icore -I$(MUPDF_DIR)/include mac/tests/SPDFMacAgentChannelTests.mm mac/SPDFMacAgentChannel.mm mac/SPDFMacSzpdfArguments.mm mac/SPDFMacSzpdfHelp.mm mac/SPDFMacSzpdfAnnotateCommands.mm mac/SPDFMacCommandLineTool.mm mac/SPDFMacAgentComments.mm mac/SPDFMacMarkdownComments.mm mac/SPDFMacAIFileTransaction.mm $(CORE_OBJS) $(MUPDF_LIBS) -framework Cocoa -lm -o "$(BUILD)/SPDFMacAgentChannelTests"
 	"$(BUILD)/SPDFMacAgentChannelTests"
 
 mac-agent-tests: | $(BUILD)
@@ -678,7 +749,7 @@ $(MAC_BIN): $(MAC_APP_OBJS) $(MAC_SWIFT_OBJ) mac/ShenzhenPDF.entitlements core/s
 		$(MAC_APP_OBJS) $(MAC_SWIFT_LINK) $(CORE_OBJS) "$(YAML_OBJ)" $(MAC_MD4C_OBJ) $(MAC_GUMBO_OBJS) $(MAC_FRIENDS_LINK) \
 		$(MUPDF_LIBS) -framework Cocoa -framework QuartzCore -framework PDFKit -framework \
 		UniformTypeIdentifiers -framework CoreServices -framework Security -framework LocalAuthentication \
-		-framework ImageIO $(MAC_FRIENDS_FRAMEWORKS) -lm -Wl,-dead_strip -Wl,-x -o "$(MAC_BIN)"
+		-framework ImageIO -framework Vision $(MAC_FRIENDS_FRAMEWORKS) -lm -Wl,-dead_strip -Wl,-x -o "$(MAC_BIN)"
 	# szpdf, the command-line tool, is the app's executable under another name (mac/SPDFMacSzpdf.h).
 	ln -sf ShenzhenPDF "$(MAC_APP)/Contents/MacOS/szpdf"
 	@if otool -L "$(MAC_BIN)" | grep -Eq 'libcrypto|/opt/homebrew|/usr/local'; then \
@@ -780,7 +851,7 @@ install: mac-app
 LINUX_GTK4_SRCS := $(sort $(wildcard linux/gtk4/*.c))
 
 linux-gtk4: mupdf-libs | $(BUILD)
-	$(CC) $(PORTABLE_OPTFLAGS) -Wall -Icore -Ilinux/gtk4 -I$(MUPDF_DIR)/include $$(pkg-config --cflags gtk4 libadwaita-1) "$(CORE_SRC)" "$(CORE_SELECTION_SRC)" "$(CORE_SELECTION_SUPPORT_SRC)" "$(CORE_RECOLOR_SRC)" "$(YAML_SRC)" core/spdf_link.c $(LINUX_GTK4_SRCS) $(MUPDF_LIBS) $$(pkg-config --libs gtk4 libadwaita-1 openssl) -lm -o "$(BUILD)/ShenzhenPDF-gtk4"
+	$(CC) $(PORTABLE_OPTFLAGS) -Wall -Icore -Ilinux/gtk4 -I$(MUPDF_DIR)/include $$(pkg-config --cflags gtk4 libadwaita-1) "$(CORE_SRC)" "$(CORE_SELECTION_SRC)" "$(CORE_SELECTION_SUPPORT_SRC)" "$(CORE_RECOLOR_SRC)" "$(YAML_SRC)" core/spdf_link.c core/spdf_camera_raw.c $(LINUX_GTK4_SRCS) $(MUPDF_LIBS) $$(pkg-config --libs gtk4 libadwaita-1 openssl) -lm -o "$(BUILD)/ShenzhenPDF-gtk4"
 
 LINUX_GTK4_TEST_SRCS := $(sort $(wildcard linux/gtk4/tests/*_test.c))
 LINUX_GTK4_TEST_BINS := $(patsubst linux/gtk4/tests/%.c,$(BUILD)/%,$(LINUX_GTK4_TEST_SRCS))

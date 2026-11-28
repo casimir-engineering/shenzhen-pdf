@@ -12,6 +12,20 @@ pub mod stream;
 use szfriends_wire::route::RouteMethod;
 
 pub use connection::{ConnEvent, Connection};
+
+/// Where the transport's lines for the helper's log go (the helper sets it once; unset: nowhere). They name candidate
+/// types, families, address classes and timings, never an address, a port or a key (ADR 0011 § Technique log).
+static LOG: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+pub fn set_log(log: fn(&str)) {
+    let _ = LOG.set(log);
+}
+
+pub(crate) fn log_line(line: &str) {
+    if let Some(log) = LOG.get() {
+        log(line);
+    }
+}
 pub use stream::{ChannelStream, StreamInput, StreamWriter};
 
 /// Largest data-channel message (every browser accepts 64 KiB).
@@ -173,7 +187,28 @@ impl TransportConfig {
 /// Configures the stack once per process, before any peer connection exists.
 pub fn configure_stack() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| szfriends_datachannel_sys::set_thread_pool_size(1));
+    ONCE.call_once(|| {
+        szfriends_datachannel_sys::set_thread_pool_size(1);
+        // Test builds only: SZFRIENDS_TEST_STACK_LOG=<rtc.h level> when the core is compiled.
+        if let Some(level) = option_env!("SZFRIENDS_TEST_STACK_LOG").and_then(|l| l.parse::<u8>().ok()) {
+            szfriends_datachannel_sys::log_to_stderr_at(level);
+        }
+        // Test: SZFRIENDS_TEST_SCTP="<cc>,<max burst>" when the core is compiled (test builds only).
+        if let Some(spec) = option_env!("SZFRIENDS_TEST_SCTP") {
+            let mut parts = spec.split(',').map(|p| p.trim().parse::<u8>().ok());
+            let congestion_control = parts.next().flatten();
+            let max_burst = parts.next().flatten();
+            let mut kib = spec.split(',').skip(2).map(|p| p.trim().parse::<u32>().ok());
+            let send_buffer = kib.next().flatten().map(|k| k * 1024);
+            let receive_buffer = kib.next().flatten().map(|k| k * 1024);
+            szfriends_datachannel_sys::set_sctp_settings(szfriends_datachannel_sys::SctpSettings {
+                congestion_control,
+                max_burst,
+                send_buffer,
+                receive_buffer,
+            });
+        }
+    });
 }
 
 /// Releases stack objects on the stack's release thread: deleting a connection blocks until its transports stop, which

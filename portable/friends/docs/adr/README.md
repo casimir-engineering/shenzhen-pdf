@@ -47,7 +47,7 @@ the lead accepts them.
 - [0014 Sync between one person's devices](0014-sync.md) (Proposed): every change an event signed by its device,
   captured by comparing the store with what was last recorded; merges by set, maximum, last writer and tombstones
   that win; anti-entropy over SYNC frames between our own devices found by tags only they match; friends reach any of
-  our devices; files copy up to 25 MB by themselves. Interfaces: `friends/service/sync/SZFriendsSync.h`,
+  our devices; files copy up to 25 MB by themselves (superseded by 0023: none does). Interfaces: `friends/service/sync/SZFriendsSync.h`,
   `friends/service/store/SZFriendsStoreSync.h`.
 - [0015 The portable core](0015-portable-core.md) (Proposed): Friends on Windows, Linux, Android and iOS as a Rust
   core implementing the same wire formats and the same view contract, a helper process on desktops and in-process on
@@ -129,4 +129,19 @@ and 0007 (search no longer holds mentions' IDs and keys).
 - [0021 Peer-to-peer Wi-Fi on demand](0021-peer-to-peer-wifi-on-demand.md) (Proposed): a sighting lists every route
   its Bonjour entry was seen on and a direct Wi-Fi lane is pinned to awdl, so the lane beside a slow LAN opens at last;
   AWDL is on only without a network, or while a transfer wants that lane and it raises the rate by 10 %, since awake
-  AWDL took the Mac's Wi-Fi off its channel 72 ms in every 524 ms.
+  AWDL took the Mac's Wi-Fi off its channel 72 ms in every 524 ms. § 2 superseded by 0022.
+- [0022 Direct Wi-Fi only off Wi-Fi](0022-direct-wifi-only-off-wifi.md) (Accepted, the owner's rule): AWDL and the
+  Wi-Fi Direct boost only when neither device is on a Wi-Fi network, or the one that is is a phone on mobile data;
+  each side says so in its handshake (capability bit 6) and in BOOST's Abilities (bit 4), and older helpers never get
+  direct Wi-Fi; a Mac wakes AWDL exactly while off Wi-Fi, never beside a LAN for speed (both 25 MB/s triggers gone);
+  no device leaves its network silently.
+- [0023 Download here](0023-download-here.md) (Accepted, the owner's rule): no file copies to another of the person's
+  computers by itself, in You or from a friend, whatever its size; each lists it and copies it when the person presses
+  Download here there (`fetch_from_device`, formerly Get). No wire change: copies are the receiver's requests, so a
+  released helper keeps pulling by itself and an updated one serves it.
+- [0024 Friends protocol 1 and 2](0024-friends-protocol-1-and-2.md) (Accepted, the owner's request): protocol 1 is
+  every release up to ShenzhenPDF and Shenzhen Files 26.11.19-1 and Shenzhen 3D 0.2.10, protocol 2 every helper since
+  (handshake bit 8, which also says bits 6 and 7 and BOOST's Abilities bit 4 are known); same frames, so a protocol 2
+  helper keeps sessions with protocol 1 peers without direct Wi-Fi, AES sessions or a boost (PROTOCOL.md § Friends
+  protocol 1 and 2); their support goes after 2027-06-30, every path tagged `FRIENDS-PROTOCOL-1: remove after
+  2027-06-30`.

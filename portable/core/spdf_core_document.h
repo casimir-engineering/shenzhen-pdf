@@ -18,8 +18,16 @@
 #include "spdf_recolor.h"
 
 #include "mupdf/fitz.h"
+#include "mupdf/pdf.h"
 
 #include <stdint.h>
+
+/* A file as a document last left it: opened from it, or saved into it (spdf_core_open_hooks.h). */
+typedef struct spdf_file_seen {
+    long long size, mtime_sec, device, inode;
+    long mtime_nsec;
+    int known;
+} spdf_file_seen;
 
 typedef struct spdf_page_size_cache {
     float width;
@@ -72,6 +80,26 @@ struct spdf_document {
      * without some of its bytes fails with SPDF_NOT_DOWNLOADED instead of showing a wrong page. */
     int progressive;
     int rendering; /* inside a render: its page-size lookup asks for the bytes it waits on (see spdf_page_size) */
+    char* deferred_save_path; /* a save owed to this path (spdf_deferred_save.h), written by spdf_close at the latest */
+    int save_prepared_next;   /* the next object spdf_prepare_save_step reads */
+    char* opened_path;        /* the file it was opened from, and how it was then or after its last save there: an */
+    spdf_file_seen opened_file; /* increment is never appended to a file another app changed since */
+};
+
+/* Whether the person may annotate or fill in this PDF. The owner's restrictions only bind a PDF that needed a password
+ * to open (until the owner password is given): on one that opens without a password they are advisory, as the
+ * reader's comments have always treated them (activePDFAllowsCommentChangesFor:). Fill & Sign and Annotate ask here. */
+static inline int spdf_owner_allows(spdf_document* doc, fz_permission permission) {
+    if (!doc || !doc->doc) return 0;
+    return !doc->password_protected || fz_has_permission(doc->ctx, doc->doc, permission);
+}
+
+/* Body of the public cancellation token (shenzhen_pdf_core.h): just an fz_cookie, here so sibling units that run a
+ * page themselves (spdf_fill_snap.c) can honour it. cancel() writes cookie.abort from any thread while a run on
+ * another thread polls it; abort is a plain int flag that MuPDF only ever reads during a run, so the unsynchronized
+ * write is benign (worst case the run aborts at the next poll point). */
+struct spdf_render_token {
+    fz_cookie cookie;
 };
 
 /* Documents read while they download. spdf_progressive.c installs these on its first registration; a frontend that
@@ -82,6 +110,27 @@ typedef struct spdf_core_progressive_hooks {
     void (*set_quiet)(int on);
 } spdf_core_progressive_hooks;
 void spdf_core_set_progressive_hooks(const spdf_core_progressive_hooks* hooks);
+/* Formats MuPDF does not read, turned into a document it does (spdf_sensor_raw.c adds one for camera sensor frames,
+ * spdf_camera_raw.c one for RAW photos). Returns NULL for a path it does not handle; throws when it handles the path
+ * but cannot show it. Hooks claim disjoint extensions, so their order does not matter. */
+typedef fz_document* (*spdf_core_open_hook)(fz_context* ctx, const char* path);
+void spdf_core_add_open_hook(spdf_core_open_hook hook);
+/* Called with every document opened from a path (spdf_picture_text.c installs one that lays a picture's recognised
+ * text over it). Returns `doc` itself or a document that took it over; never throws. */
+typedef fz_document* (*spdf_core_wrap_hook)(fz_context* ctx, const char* path, fz_document* doc);
+void spdf_core_set_picture_text_hook(spdf_core_wrap_hook hook);
+/* Called by spdf_close, on the closing thread, while the document and its context are still whole. */
+typedef void (*spdf_core_close_hook)(spdf_document* doc);
+void spdf_core_set_close_hook(spdf_core_close_hook hook);
 #define SPDF_NOT_DOWNLOADED "This page has not downloaded yet."
+
+/* After an incremental save. MuPDF remembers the size the file had when it was opened and cuts the file back to it
+ * before the next incremental save, so a second save dropped the first one while its cross-reference still pointed
+ * there (a damaged file, the first change lost). When the save grew the very file the document reads, it ends there. */
+static inline void spdf_follow_incremental_save(fz_context* ctx, pdf_document* pdf) {
+    if (!pdf || !pdf->file) return;
+    fz_seek(ctx, pdf->file, 0, SEEK_END);
+    if (fz_tell(ctx, pdf->file) > pdf->file_size) pdf->file_size = fz_tell(ctx, pdf->file);
+}
 
 #endif /* SPDF_CORE_DOCUMENT_H */

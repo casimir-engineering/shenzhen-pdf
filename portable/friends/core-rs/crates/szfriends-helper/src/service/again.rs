@@ -11,6 +11,7 @@ use szfriends_core::store::sync_log::YOU;
 use szfriends_core::store::{sync_files, unix_now, Relation};
 use szfriends_core::sync::holds_transfer;
 use szfriends_core::sync::{again_state, set_again_state, AgainFile, AgainMessage, AgainRequester, AgainServer};
+use szfriends_core::transfer::ServeError;
 use szfriends_core::wire::{tag, Frame, FrameType, Pattern};
 
 use super::State;
@@ -145,6 +146,45 @@ impl State {
     /// HASHES, PART or HAVE of a copy by blocks Get again runs on this session (ADR 0018 § 4): `true` when it was
     /// one, whichever side this computer is.
     pub(crate) fn again_block_frame(&mut self, id: u64, frame: &Frame) -> bool {
+        self.again_block_frame_on(id, id, frame)
+    }
+
+    /// As [`State::again_block_frame`], for a frame that came on `lane` of `id`'s group.
+    pub(crate) fn again_block_frame_on(&mut self, id: u64, lane: u64, frame: &Frame) -> bool {
+        let handled = self.copy_or_pull_frame(id, frame);
+        if handled && frame.frame_type == FrameType::Part {
+            self.acknowledge_pieces_of_part(lane, frame);
+        }
+        handled
+    }
+
+    /// On Bluetooth the pieces a copy's or a pull's PART completes go back at once in a HAVE's Pieces (ADR 0018 § 3),
+    /// as a friend's transfer's do and as the Mac's helper sends them: the side serving it paces its radio by them
+    /// (`radio_pace.rs`). Whole blocks still come in the Ranges of the HAVEs the copy sends; the serving side needs
+    /// nothing else from these. A block's parts come in order on one session, so a piece is whole when a part reaches
+    /// its end.
+    fn acknowledge_pieces_of_part(&mut self, lane: u64, frame: &Frame) {
+        let Some(s) = self.sessions.map.get(&lane) else { return };
+        if !s.channel.pieces() || s.meta.race_route(&s.channel) != szfriends_core::wire::RouteMethod::Bluetooth {
+            return;
+        }
+        let (Some(wire), Some(offset), Some(data)) =
+            (frame.get(tag::ID), frame.integer(tag::OFFSET), frame.get(tag::DATA))
+        else {
+            return;
+        };
+        let piece = 1u64 << szfriends_core::wire::consts::PIECE_SHIFT;
+        let (first, whole) = (offset / piece, (offset + data.len() as u64) / piece);
+        if wire.len() != 16 || whole <= first {
+            return;
+        }
+        let pieces = [(first as u32, (whole - first) as u32)];
+        for have in szfriends_core::transfer::frames::have_with_pieces(wire, &[], &[], &pieces) {
+            self.send_on(lane, &have);
+        }
+    }
+
+    fn copy_or_pull_frame(&mut self, id: u64, frame: &Frame) -> bool {
         if matches!(frame.frame_type, FrameType::Hashes | FrameType::Part) && self.pull_frame(id, frame) {
             return true; // a pull from several holders (pulls.rs)
         }
@@ -157,7 +197,10 @@ impl State {
                 serving.heard();
                 let sync = serving.sync;
                 if serving.serve.all_acknowledged() {
-                    self.again.serving.remove(&(id, transfer));
+                    self.again.serving.remove(&(id, transfer.clone()));
+                    if !sync {
+                        self.again.server.finished_serving(&transfer); // the friend may ask for another file now
+                    }
                 }
                 if sync {
                     self.changed(); // the You row says how far the copy is
@@ -216,26 +259,54 @@ impl State {
         for key in keys {
             loop {
                 let Some(session) = self.sessions.map.get_mut(&id) else { return };
-                if !session.channel.is_established() || !super::blocks::bulk_has_room(&session.channel) {
+                let route = session.meta.race_route(&session.channel);
+                if !session.channel.is_established() || !super::blocks::bulk_has_room(&session.channel, route) {
                     return;
                 }
-                let Some(Serving { serve, path, sync, .. }) = self.again.serving.get_mut(&key) else { break };
+                let Some(serving) = self.again.serving.get_mut(&key) else { break };
+                if serving.logged.0.elapsed().as_secs_f64() >= 2.0 {
+                    let since = serving.logged.0.elapsed().as_secs_f64();
+                    let pace = session.link.pace().map(|p| format!(", {p}")).unwrap_or_default();
+                    crate::log!(
+                        "serve {} after {:.1} s: {:.1} MB sent ({:.2} MB/s lately), {} frames queued{pace}",
+                        &key.1[..key.1.len().min(8)],
+                        serving.started.elapsed().as_secs_f64(),
+                        serving.sent_bytes as f64 / 1e6,
+                        serving.sent_bytes.saturating_sub(serving.logged.1) as f64 / 1e6 / since,
+                        session.channel.queued_frames().1
+                    );
+                    serving.logged = (std::time::Instant::now(), serving.sent_bytes);
+                }
+                let Serving { serve, sync, reader, .. } = serving;
                 let sync = *sync;
+                if route == szfriends_core::wire::RouteMethod::Bluetooth {
+                    // Copies cut 48 KiB parts; on Bluetooth a message behind one would wait half a second.
+                    serve.set_part_bytes(super::lanes::part_bytes(route));
+                }
                 if let Some(part) = serve.next_part() {
                     super::meter::count(&self.meter, &part, session.meta.race_route(&session.channel));
+                    let bytes = part.get(tag::DATA).map_or(0, <[u8]>::len) as u64;
                     session.channel.send_frame(&part, szfriends_core::session::monotonic_now());
+                    if let Some(serving) = self.again.serving.get_mut(&key) {
+                        serving.sent_bytes += bytes;
+                    }
                     continue;
                 }
                 let Some(block) = serve.next_block() else { break };
-                let (offset, length) = serve.geometry().span(block);
-                let mut data = vec![0u8; length];
-                let read = std::fs::File::open(&*path)
-                    .and_then(|f| szfriends_core::transfer::tree::read_exact_at(&f, &mut data, offset));
-                if read.is_err() || serve.load_block(block, data).is_err() {
+                // Read and checked ahead on the reader's thread, as a rule; the blocks asked after it go there next.
+                let read = serve.leaf(block).ok_or(ServeError::Changed).and_then(|leaf| reader.take(block, &leaf));
+                let loaded = read.and_then(|data| serve.load_checked(block, data));
+                let ahead: Vec<_> =
+                    serve.upcoming(reader.depth()).into_iter().filter_map(|b| Some((b, serve.leaf(b)?))).collect();
+                reader.ahead(&ahead);
+                if loaded.is_err() {
                     // Changed or gone since it was checked: the other side hears it is gone (and the You row stops
                     // saying it is being copied).
                     self.again.serving.remove(&key);
                     self.changed();
+                    if !sync {
+                        self.again.server.finished_serving(&key.1);
+                    }
                     if sync {
                         let mut none = vec![6u8, key.1.len() as u8];
                         none.extend_from_slice(key.1.as_bytes());
@@ -278,7 +349,12 @@ impl State {
         self.join_session_closed(id);
         self.own_device_session_closed(id);
         self.again.requesters.remove(&id);
+        let ended: Vec<String> =
+            self.again.serving.iter().filter(|((s, _), v)| *s == id && !v.sync).map(|((_, t), _)| t.clone()).collect();
         self.again.serving.retain(|(session, _), _| *session != id);
+        for transfer in ended {
+            self.again.server.finished_serving(&transfer);
+        }
         self.pull_session_closed(id);
     }
 
