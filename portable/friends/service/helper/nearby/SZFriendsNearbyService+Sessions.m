@@ -4,6 +4,7 @@
 #import "service/discovery/SZFriendsDiscoveryInternal.h"
 #import "service/helper/nearby/SZFriendsNearbyDevices.h"
 #import "service/sync/SZFriendsAgain.h"
+#import "service/sync/SZFriendsSync.h"
 #import "service/helper/nearby/SZFriendsNearbyJoin.h"
 
 #import "service/identity/SZFriendsIdentity.h"
@@ -74,6 +75,7 @@
     // The link is captured strongly: the channel drops every callback when it terminates, which breaks the cycle.
     channel.onEstablished = ^{ [weakSelf linkWentLive:link]; };
     channel.onFrame = ^(SZFriendsFrame *frame) { [weakSelf link:link receivedFrame:frame]; };
+    channel.onBytes = ^{ [weakSelf pullBytesFromLink:link]; };
     channel.onFrameQueued = ^(SZFriendsFrame *frame) { [weakSelf link:link meterFrame:frame]; };
     channel.onClose = ^(NSError *error) { [weakSelf link:link closedWithError:error]; };
     if (link.purpose == SZFriendsLinkPurposeBrowse) {
@@ -165,8 +167,8 @@
     if (channel.isInitiator && link.laneHead != nil) {
         // One of our lanes (+Blocks): it joins its group, never the race.
         SZFriendsPeerLink *head = link.laneHead;
-        if (head.closed || !channel.fastTransfers || head.blocks == nil) {
-            [head.blocks laneDown:link.laneSerial];
+        if (head.closed || !channel.fastTransfers || ![self headTakesLanes:head]) {
+            [self laneOfHead:head down:link.laneSerial];
             [channel closeWithReason:SZFriendsCloseReasonNormal];
             return;
         }
@@ -315,7 +317,7 @@
     // Another of this person's devices (ADR 0016): both sessions stay. The one carrying the conversation keeps it;
     // the other carries what its own device sends and asks for (Get again), and takes over if the first ends.
     NSData *newRemote = link.channel.remoteIdentityKey, *oldRemote = current.channel.remoteIdentityKey;
-    if (newRemote != nil && oldRemote != nil && ![newRemote isEqualToData:oldRemote]) return;
+    if (newRemote && oldRemote && ![newRemote isEqualToData:oldRemote]) return [self startStandbyLink:link];
     switch ([self raceOfLink:link against:current]) {
     case SZFriendsRaceKeepsNew:
         [self traceRaceOfLink:link against:current outcome:@"keeps the new one, the transfers move to it"];
@@ -323,10 +325,12 @@
         [self adoptLink:link];
         return;
     case SZFriendsRaceKeepsCurrent:
+        if ([self refuseRepeatedDialOnLink:link against:current]) return;
         [self traceRaceOfLink:link against:current outcome:@"keeps the current one"];
         [self supersedeLink:link];
         return;
     case SZFriendsRaceWaits:
+        if ([self refuseRepeatedDialOnLink:link against:current]) return;
         [self traceRaceOfLink:link against:current outcome:@"waits for their CLOSE (double dial)"];
         return; // the responder's copy of a double dial waits for the initiator's CLOSE
     }
@@ -367,6 +371,7 @@
     // Resume and route migration are one mechanism: the new session announces every unfinished download's durable
     // offset and the sender continues from there (ADR 0001 § Resume and route migration).
     [self startTransfersOnLink:link];
+    [self confirmReceivedOnLink:link];
     [self deliverPendingOnLink:link];
     [self startAgainOnLink:link]; // files asked for again (+Again)
     [self onlineRoutesChanged];
@@ -425,8 +430,12 @@ static BOOL SZFriendsEndWasSupersededByPeer(NSError *error) {
     [self traceEndOfLink:link error:error];
     if (link.lane || link.laneHead != nil) {
         // A lane ends alone: the group goes on with its first session (ADR 0018 § 6).
-        [link.laneHead.lanes removeObject:link];
-        [link.laneHead.blocks laneDown:link.laneSerial];
+        SZFriendsPeerLink *head = link.laneHead;
+        [head.lanes removeObject:link];
+        [self laneOfHead:head down:link.laneSerial];
+        // What it served (+OwnLanes) is no longer shown as being copied from here, and a friend's slot frees.
+        for (NSString *transferID in link.servedCopies.allKeys) [self endServe:transferID onLink:link];
+        link.servedCopies = nil;
         if (link.dialKey != nil) [self.dialing removeObject:link.dialKey];
         return;
     }
@@ -477,9 +486,9 @@ static BOOL SZFriendsEndWasSupersededByPeer(NSError *error) {
             }
         }
     }
-    // The friend superseded this session and nothing here replaces it: it kept one with another of our computers.
-    if (conversationID != nil && link.live && !link.probe && SZFriendsEndWasSupersededByPeer(error) &&
-        [self liveLinkForConversation:conversationID] == nil) {
+    // The friend superseded it and no session here replaces it: it keeps one with another of our devices or of theirs.
+    BOOL replaced = [self liveLinkForConversation:conversationID] != nil && wasActive;
+    if (conversationID != nil && link.live && !link.probe && SZFriendsEndWasSupersededByPeer(error) && !replaced) {
         [self noteSessionKeptElsewhereForConversation:conversationID];
     }
     // What this link had in flight is Queued again: the session carrying the conversation now sends it (the

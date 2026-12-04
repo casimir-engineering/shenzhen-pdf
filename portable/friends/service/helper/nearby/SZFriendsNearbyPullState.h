@@ -14,12 +14,19 @@ NS_ASSUME_NONNULL_BEGIN
 // One device a pull asks: by AGAIN (the friend who sent the file) or by SYNC (another of the person's devices).
 @interface SZFriendsPullHolder : NSObject
 @property(nonatomic, weak) SZFriendsPeerLink *link;
+// The device's session: `link` itself, or the one whose group this lane is of (+OwnLanes).
+@property(nonatomic, weak) SZFriendsPeerLink *head;
+@property(nonatomic) uint64_t headTraceID, traceID; // for the log once the links are gone
+@property(nonatomic) uint64_t bytes; // of its parts written to the copy, for the log
 @property(nonatomic) SZFriendsSourceID source;
 @property(nonatomic) BOOL sync;
 @property(nonatomic) SZFriendsRouteMethod route;
 @property(nonatomic) BOOL up;  // its BLOCKS FOLLOW named the copy's tree: it serves
 @property(nonatomic) BOOL out; // it answered NONE, or its tree is not the copy's: not asked again in this pull
 @property(nonatomic) uint32_t delivered;
+// The block it was first asked for (which brings its tree), and when: the planner counts it as asked.
+@property(nonatomic) uint32_t probe;
+@property(nonatomic) double probeAt;
 @end
 
 @interface SZFriendsPullCopy : NSObject
@@ -40,6 +47,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) uint64_t loggedBytes;
 @property(nonatomic) uint32_t stalls;       // the watchdog's rounds since a holder last sent anything
 @property(nonatomic) double askedAgainAt;  // when the watchdog last asked the holders again; 0 before
+// What the friend's devices answered that could not serve it: Get again ends as gone only once every holder is out,
+// none said not now, and one said gone.
+@property(nonatomic) BOOL saidGone;
+@property(nonatomic) BOOL saidNotNow;
 @end
 
 // Monotonic seconds, the pulls' clock.

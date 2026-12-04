@@ -187,7 +187,9 @@ static NSData *_Nullable SZFriendsKeyFromHex(NSString *hex) {
     __weak SZFriendsNearbyService *weakSelf = self;
     __weak SZFriendsSyncExchange *weakExchange = exchange;
     exchange.wantBlocks = ^(NSString *transferID, NSString *path, uint64_t size, uint8_t shift, NSData *ranges) {
-        SZFriendsPeerLink *strongLink = weakLink;
+        // Asked on a lane of this session (+OwnLanes): served there.
+        SZFriendsPeerLink *lane = weakSelf.ownLaneAnswering;
+        SZFriendsPeerLink *strongLink = lane.laneHead == weakLink ? lane : weakLink;
         if (strongLink == nil || ![weakSelf serveCopyOnLink:strongLink transfer:transferID path:path size:size
                                                       shift:shift ranges:ranges sync:YES]) {
             [weakExchange sendNone:transferID];
@@ -202,6 +204,8 @@ static NSData *_Nullable SZFriendsKeyFromHex(NSString *hex) {
     [engine captureLocalChanges];
     [self schedulePullReconsider];
     [exchange start];
+    // A group like a friend's (ADR 0018 § 6), so a copy can add a Bluetooth lane beside a slow route (+OwnLanes).
+    [self formOwnLaneGroupOnLink:link];
     [self changed];
 }
 
@@ -244,7 +248,12 @@ static NSData *_Nullable SZFriendsKeyFromHex(NSString *hex) {
         SZFriendsHelperLog(@"sync with one of our devices %@: %@", left ? @"ended" : @"failed",
                            error.localizedDescription ?: @"no message");
         [link.channel closeWithReason:left ? SZFriendsCloseReasonNormal : SZFriendsCloseReasonProtocolError];
+        return;
     }
+    // A HELLO or an ACK says what the other device holds now: the You items it lists or holds say so ("Ready to
+    // download on …", "Here and on …"), not only at the next change of something else.
+    uint8_t kind = ((const uint8_t *)message.bytes)[0];
+    if (kind == 1 || kind == 3) [self changed];
 }
 
 - (void)syncLinkClosed:(SZFriendsPeerLink *)link {

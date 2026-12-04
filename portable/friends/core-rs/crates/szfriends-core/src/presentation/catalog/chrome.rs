@@ -141,8 +141,15 @@ pub(super) const CORE: &[(&str, &str)] = &[
     // Routes and estimates
     ("route.lan", "Nearby, on your network"),
     ("route.p2p_wifi", "Nearby, over direct Wi-Fi"),
-    ("route.bluetooth", "Nearby, over Bluetooth LE"),
+    ("route.bluetooth", "Nearby, over Bluetooth"),
     ("route.local", "Nearby"),
+    // Every way a friend nearby can be reached right now, when there is more than one: "Nearby, on your network and
+    // over Bluetooth"; after a session online, "Online, direct, and nearby over Bluetooth".
+    ("route.way.lan", "on your network"),
+    ("route.way.p2p_wifi", "over direct Wi-Fi"),
+    ("route.way.bluetooth", "over Bluetooth"),
+    ("route.nearby.ways", "Nearby, {ways}"),
+    ("route.online.nearby", "{route}, and nearby {ways}"),
     ("route.online", "Online"),
     // A session straight to the friend's Mac over the Internet, or through the relay when nothing direct works.
     ("route.internet", "Online, direct"),
@@ -154,7 +161,7 @@ pub(super) const CORE: &[(&str, &str)] = &[
     ("route.connecting", "Connecting to {first}…"),
     // They answered, but every way failed, the relay included; things keep waiting (composer.note.unreachable).
     ("route.unreachable", "Couldn’t connect just now"),
-    ("estimate.bluetooth", "Over Bluetooth LE"),
+    ("estimate.bluetooth", "Over Bluetooth"),
     ("estimate.relay", "Through the Friends relay"),
     ("estimate.with_time", "{route}, {duration}"),
     // File kinds; anything else shows its extension in capitals

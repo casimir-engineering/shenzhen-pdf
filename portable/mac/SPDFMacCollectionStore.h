@@ -17,10 +17,6 @@ FOUNDATION_EXPORT NSNotificationName const SPDFCollectionStoreDidChangeNotificat
 - (NSDictionary*)settings;
 - (BOOL)updateSettings:(NSDictionary*)changes error:(NSError**)error;
 - (BOOL)isEnabled;
-// Metadata-only: no volume query.
-- (BOOL)isStorageLimited;
-// Explicit settings/cleanup only; never called during construction or launch.
-- (NSDictionary*)storageBudget;
 - (NSArray<NSDictionary*>*)documents;
 - (nullable NSDictionary*)documentForPath:(NSString*)path;
 - (NSArray<NSDictionary*>*)versionsForDocumentID:(NSString*)documentID;
@@ -88,6 +84,9 @@ FOUNDATION_EXPORT NSNotificationName const SPDFCollectionStoreDidChangeNotificat
 // Disabled: none, but they are recorded, so turning Collection on later imports nothing received meanwhile.
 // Unset (no Collection is created for this), a damaged index or an unavailable location: nil, nothing recorded.
 - (nullable NSArray<NSString*>*)claimReceivedFiles:(NSDictionary<NSString*, NSNumber*>*)files;
+// Received files the person moved in Finder, at `paths` now: each entry that held one of them (the same file, no
+// longer at its old path) points at it, keeping its history. A path that has an entry already is left alone.
+- (void)followMovedReceivedPaths:(NSArray<NSString*>*)paths;
 @end
 @interface SPDFMacCollectionStore (Access)
 - (BOOL)setExcluded:(BOOL)excluded path:(NSString*)path error:(NSError**)error;
@@ -127,13 +126,19 @@ FOUNDATION_EXPORT NSNotificationName const SPDFCollectionStoreDidChangeNotificat
 // Collections containing editable copies must stay on the same disk to preserve live file writes.
 - (BOOL)relocateToURL:(NSURL*)URL error:(NSError**)error;
 @end
-@interface SPDFMacCollectionStore (Cleanup)
+@interface SPDFMacCollectionStore (Capacity)
+// Metadata-only: no volume query.
+- (BOOL)isStorageLimited;
+// Explicit settings/cleanup only; never called during construction or launch.
+- (NSDictionary*)storageBudget;
 // Preview does not create storage. Applying rejects a stale review without deleting anything.
 // Plan: storageLimitBytes, usedBytes, projectedBytes, reclaimedBytes, canApply,
 // removedVersionCount, removedDocumentCount, reviewToken, removals (documentID,
 // versionID, title, capturedAt, openCount, stage: previousVersion/document).
 - (NSDictionary*)previewStoragePolicy:(NSDictionary*)policy;
 - (BOOL)applyStoragePolicy:(NSDictionary*)policy reviewedPlan:(NSDictionary*)plan error:(NSError**)error;
+@end
+@interface SPDFMacCollectionStore (Cleanup)
 - (NSDictionary*)previewStorageLimit:(unsigned long long)limit;
 - (BOOL)applyStorageLimit:(unsigned long long)limit reviewedPlan:(NSDictionary*)plan error:(NSError**)error;
 // Explicit user opens only; callers exclude restoration, capture and history previews.

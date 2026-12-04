@@ -158,6 +158,13 @@ impl State {
             return self.trace_routes(conversation, format!("not dialing for {wait:.0} s: {why}"));
         }
         let current = live.map_or(RouteMethod::None, |id| self.sessions.map[&id].channel.initiator_route());
+        // This candidate is their first device. A session with another of theirs carrying the conversation says
+        // nothing about this one's routes: a dial "faster" than it only stands by beside it (ADR 0016), and was
+        // dialed again at every sighting. Like their other devices (friend_devices.rs), this one is dialed while none
+        // of theirs carries one.
+        if let Some(id) = live.filter(|id| self.with_other_device(*id, person.identity_key.as_ref())) {
+            return self.trace_routes(conversation, format!("not dialed: session #{id} with another of their devices"));
+        }
         let now = unix_now();
         let attempts = self.nearby.racer.attempts(candidate, self.nearby.merger.matcher(), now);
         if attempts.is_empty() && live.is_none() && deliverable {
@@ -178,13 +185,13 @@ impl State {
         let mut notes: Vec<String> = sighted
             .iter()
             .filter(|r| !tried.contains(r))
-            .map(|r| format!("{r:?} skipped (backing off, or not usable here)"))
+            .map(|r| format!("{r} skipped (backing off, or not usable here)"))
             .collect();
         let mut started = false;
         for attempt in attempts {
             let route = attempt.sighting.route;
             if !should_start(&attempt, current) {
-                notes.push(format!("{route:?} not dialed (no better than the live {current:?})"));
+                notes.push(format!("{route} not dialed (no better than the live {current})"));
                 continue;
             }
             let options = self.ik_options(person, route);
@@ -192,12 +199,12 @@ impl State {
             plan.conversation = Some(conversation.clone());
             let dialing = self.dial(plan, attempt.delay);
             notes.push(match dialing {
-                true => format!("{route:?} dialing in {:.1} s", attempt.delay),
-                false => format!("{route:?} already being dialed"),
+                true => format!("{route} dialing in {:.1} s", attempt.delay),
+                false => format!("{route} already being dialed"),
             });
             started |= dialing;
         }
-        let line = format!("seen on {sighted:?}, live {current:?}; {}", notes.join("; "));
+        let line = super::trace::routes_line(&sighted, current, &notes);
         self.trace_routes(conversation, line);
         if started && live.is_none() && deliverable {
             self.mark_connecting(conversation);
@@ -331,9 +338,10 @@ impl State {
 
     /// Stages a dial after `delay`; `false` when one for that purpose and endpoint already runs.
     pub(crate) fn dial(&mut self, plan: DialPlan, delay: f64) -> bool {
-        // A test build that measures the Internet's direct route to our own devices dials them on nothing nearby
-        // (SZFRIENDS_TEST_INTERNET_ONLY set when the core is compiled; never in a release).
-        if TEST_INTERNET_ONLY && plan.purpose == Purpose::OwnDevice {
+        // A test build that measures the Internet's direct route to our own devices and friends dials them, and lanes
+        // beside them, on nothing nearby (SZFRIENDS_TEST_INTERNET_ONLY set when the core is compiled; never in a
+        // release).
+        if TEST_INTERNET_ONLY && matches!(plan.purpose, Purpose::OwnDevice | Purpose::Friend | Purpose::Lane) {
             return false;
         }
         // A test build that measures Bluetooth between our own devices dials them on nothing else.
@@ -360,10 +368,15 @@ impl State {
                 Purpose::OwnDevice => plan.options.expected_identity.and_then(|d| self.own_device_live_link(&d)),
                 _ => None,
             };
-            let pointless =
-                live.is_some_and(|id| !is_better(plan.route, self.sessions.map[&id].channel.initiator_route()));
+            // Nor is a dial to a device while another of theirs carries the conversation (reach_person).
+            let elsewhere = plan.purpose == Purpose::Friend
+                && live.is_some_and(|id| self.with_other_device(id, plan.options.expected_identity.as_ref()));
+            let pointless = elsewhere
+                || live.is_some_and(|id| !is_better(plan.route, self.sessions.map[&id].channel.initiator_route()));
             if self.nearby.shut_down || pointless {
-                if pointless {
+                if elsewhere {
+                    self.trace_dial(&plan, None, "dropped: a session with another of their devices went live");
+                } else if pointless {
                     self.trace_dial(&plan, None, "dropped: a session as good went live meanwhile");
                 }
                 self.nearby.dialing.remove(&plan.dial_key);
@@ -373,7 +386,18 @@ impl State {
             let adapter = self.nearby.adapters.iter_mut().find(|a| a.method() == plan.method);
             let started = adapter.is_some_and(|a| a.dial(&plan.endpoint, dial));
             if started {
-                self.trace_dial(&plan, Some(dial), "started");
+                // Why we dial, in the Mac's helper's words: a lane, a faster route than the live session, or no
+                // session (they may not see us). The dial's number shows on the line that says how it ended.
+                let why = match live.and_then(|id| self.sessions.map.get(&id)) {
+                    _ if plan.lane.is_some() => "opening a lane".to_owned(),
+                    Some(s) => format!(
+                        "opening: faster than session #{} on {}",
+                        live.unwrap_or(0),
+                        s.meta.race_route(&s.channel)
+                    ),
+                    None => "opening: no session with them, so we dial".to_owned(),
+                };
+                self.trace_dial(&plan, None, &why);
                 self.nearby.dials.insert(dial, plan);
             } else {
                 self.trace_dial(&plan, Some(dial), "could not start (adapter off, or nothing known to open)");

@@ -547,7 +547,7 @@ nothing new before the first frame, test only at the end.
 | Width | Thin 1 pt, Medium 2 pt (default), Thick 4 pt, in page points (lines scale with the page like the page's own lines) | Three visible samples beat a slider; page points keep a line the same on paper at any zoom |
 | Remembered | Colour, width, eraser kind and size in `<state>/FillSign/drawing.json`, read the first time a drawing tool is chosen, written on change | Survives relaunch; nothing read at launch; same folder and 0600 rules as the rest of Fill & Sign |
 | Pen in the PDF | One `Ink` annotation per line (pen down to pen up): `/InkList` with one dense polyline, `/C` RGB, `/BS /W` width, round caps and joins (MuPDF writes `1 J 1 j`), Print flag | Ink is what Preview, Acrobat and pdf.js draw identically, and what the check and cross marks already use |
-| Arrow in the PDF | Also `Ink`, not `Line`: `/InkList [[tail tip] [barbL tip barbR]]` (shaft plus an open head), same colour, width, flags | Moves, erases, selects, recolours and undoes through exactly the same code as pen lines; every reader draws Ink from the same points, while a `Line` with `/LE` is redrawn by each reader with its own head size |
+| Arrow in the PDF | Also `Ink`, not `Line`: `/InkList [[tail tip] [barbL tip barbR]]` (shaft plus an open head), same colour, width, flags; a double arrow (Annotate's Double arrow, a distance marking) adds a third stroke, the same head through the tail, and keeps the `spdf-fill-arrow-` name | Moves, erases, selects, recolours and undoes through exactly the same code as pen lines; every reader draws Ink from the same points, while a `Line` with `/LE` is redrawn by each reader with its own head size |
 | Identity | `/NM (spdf-fill-pen-<uuid>)` and `/NM (spdf-fill-arrow-<uuid>)`; each piece the true eraser leaves gets a new uuid | Same `spdf-fill-` prefix as every fill item: found again after saves and in other editors, no private keys |
 | Comments | Nothing to change: `spdf_annot_obj_is_fill_item` already hides every `spdf-fill-` annotation from the Comments panel, AI tools and szpdf | Pen lines are Fill & Sign marks, not comments; verify in the final check |
 | Save Final Copy | Pen lines and arrows are baked like every other fill item (`hold_comments` keeps `spdf-fill-` items on the page) | No change needed; verify |
@@ -590,7 +590,7 @@ Fields of a real form do not react while Pen is chosen (the person chose to draw
 colour (at least 3 px), in a white ring.
 
 **Arrow.** Press at the tail, release at the tip; Shift snaps the angle to 15° steps. Shorter than 4 screen points:
-nothing is drawn. Head: an open chevron, each arm `clamp(4 + 3 x width, 6, 24)` pt at ±28° from the shaft, computed in
+nothing is drawn. Head: an open chevron, each arm `max(4 + 3 x width, 6)` pt at ±28° from the shaft, computed in
 the core from tail, tip and width, so it is the same after a move or restyle. Cursor: crosshair.
 
 **Eraser, whole lines (default).** Every pen line or arrow the eraser touches goes. "Touches" = the pointer's path

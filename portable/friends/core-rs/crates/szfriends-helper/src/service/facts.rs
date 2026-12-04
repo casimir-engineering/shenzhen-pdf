@@ -193,10 +193,37 @@ impl State {
                 )
                 .unwrap_or(0);
             item.accepted_automatically = automatic != 0;
-            // Moved or deleted: a file received or copied here whose bytes are gone from where they were saved.
+            // Moved or deleted: a file received or copied here that is gone from where it was saved, or one the person
+            // sent to You here whose bytes are no longer here (the file it was sent from moved or changed). A received
+            // file still there is here whatever its size (the person may have edited it); whether it holds the bytes as
+            // sent is holds_transfer's question, for the person's other computers.
             let synced = sync_files::transfer(conn, &transfer.transfer_id).ok().flatten();
-            let kept = transfer.received_path.is_some() && (item.outgoing || transfer.state == TransferState::Received);
-            if kept && synced.is_some_and(|t| !holds_transfer(&self.store, &t)) {
+            let you = item.outgoing && transfer.conversation_id == szfriends_core::store::sync_log::YOU;
+            let kept =
+                you || transfer.received_path.is_some() && (item.outgoing || transfer.state == TransferState::Received);
+            let received_here = !item.outgoing
+                && transfer
+                    .received_path
+                    .as_deref()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
+            // One of the person's own You files is here the same way while a file is where its copy was saved or where
+            // it was sent from, edited or not: it opens there. Edited, it no longer holds the bytes as sent, which only
+            // their other devices' Download here needs.
+            let own_here = you
+                .then(|| {
+                    [transfer.received_path.as_deref(), transfer.source_path.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+                .flatten();
+            if let Some(path) = &own_here {
+                item.local_path = Some(path.clone());
+                item.changed_since_sent = synced.as_ref().is_some_and(|t| !holds_transfer(&self.store, t));
+            }
+            if kept && !received_here && own_here.is_none() && synced.is_some_and(|t| !holds_transfer(&self.store, &t))
+            {
                 item.file_missing = true;
                 item.local_path = None;
                 item.saved_in = None;
@@ -209,9 +236,10 @@ impl State {
             item.file_name = Some(file.file_name.clone());
             item.file_size = file.size;
             item.transfer_state = TransferState::from_i64(file.state);
-            // Received there, and no other computer of ours holds it anymore.
+            // Received there, or sent to You there, and no computer of ours holds it anymore.
+            let you = file.outgoing && file.conversation_id == szfriends_core::store::sync_log::YOU;
             item.file_missing =
-                !file.outgoing && file.state == 6 && !file.holders.iter().any(|h| self.is_own_device(h));
+                (you || !file.outgoing && file.state == 6) && !file.holders.iter().any(|h| self.is_own_device(h));
         }
         if let Some(transfer_id) = item.transfer_id.clone().filter(|_| !item.outgoing) {
             self.again_facts(&mut item, &transfer_id, &row.conversation_id);

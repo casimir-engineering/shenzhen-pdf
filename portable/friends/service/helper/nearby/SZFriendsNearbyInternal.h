@@ -36,6 +36,8 @@ extern const NSTimeInterval SZFriendsNearbyConnectingTimeout;
 @property(nonatomic, readonly) SZFriendsVisibility *visibility;
 @property(nonatomic, readonly) NSMutableSet<SZFriendsPeerLink *> *links;
 @property(nonatomic, readonly) NSMutableDictionary<NSString *, SZFriendsPeerLink *> *activeLinks; // by conversation
+// A friend's offers, by transfer id: the identity key of their device that sent each (ADR 0016), this run only.
+@property(nonatomic, readonly) NSMutableDictionary<NSString *, NSData *> *offerDevices;
 // From browse handshakes, by identity key hex: the profile fields a public entry served, and its static key.
 @property(nonatomic, readonly) NSMutableDictionary<NSString *, NSDictionary<NSNumber *, NSData *> *> *publicProfiles;
 @property(nonatomic, readonly) NSMutableDictionary<NSString *, NSData *> *publicStaticKeys;
@@ -48,6 +50,8 @@ extern const NSTimeInterval SZFriendsNearbyConnectingTimeout;
 @property(nonatomic, readonly) NSMutableDictionary<NSString *, NSNumber *> *failures; // conversation -> count
 // conversation -> how many sessions in a row the friend closed for one it holds with another of our computers
 @property(nonatomic, readonly) NSMutableDictionary<NSString *, NSNumber *> *keptElsewhere;
+// device key hex -> @[count, uptime of the last]: their dials that lost to, or doubled, a live session (+Backoff)
+@property(nonatomic, readonly) NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *repeatedDials;
 @property(nonatomic, readonly) NSMutableDictionary<NSString *, NSDate *> *byIDSenders; // sender key hex -> last
 // Add by ID: when REQUEST_BY_ID last went to a device, by request token (hex), with that day's callback secret. Only
 // in memory: after a restart nothing is advertised until the next broadcast, which no device could match before.
@@ -100,6 +104,10 @@ extern const NSTimeInterval SZFriendsNearbyConnectingTimeout;
 @property(nonatomic) BOOL pullTickScheduled;
 @property(nonatomic) BOOL pullReconsiderScheduled;
 @property(nonatomic, copy, nullable) NSDate *pullCheckedAt;
+// Lanes with the person's own devices (+OwnLanes): the pass four times a second while such a group lives, and the lane
+// a WANT BLOCKS came on while the sync exchange answers it (its serve goes on that lane).
+@property(nonatomic) BOOL ownLanesPassScheduled;
+@property(nonatomic, weak, nullable) SZFriendsPeerLink *ownLaneAnswering;
 // What each route carried for each transfer moving (PROTOCOL.md § Fast transfers, Progress by route), counted as PARTs
 // and CHUNKs go and come (+Facts).
 @property(nonatomic, strong, nullable) SZFriendsRouteMeter *routeMeter;
@@ -242,6 +250,9 @@ NSString *SZFriendsTraceShort(NSString *_Nullable hex); // a conversation or tra
 - (void)noteEndOfLink:(SZFriendsPeerLink *)link;
 // The friend closed our live session for the one it holds with another of our computers, and none replaces it here.
 - (void)noteSessionKeptElsewhereForConversation:(NSString *)conversationID;
+// A session they dialed lost the race to, or doubled, `current`, a live session with the same device: YES when it was
+// one dial too many and is closed here (CLOSE repeated dial), so their helper backs off instead of dialing again.
+- (BOOL)refuseRepeatedDialOnLink:(SZFriendsPeerLink *)link against:(SZFriendsPeerLink *)current;
 // How an IK dial to a person ended before going live, per endpoint (SZFriendsRouteRacer's endpoint backoff): a
 // device re-advertising a captured tag learns who dials it, so a failing endpoint is dialed rarely for that person.
 - (void)noteDialToEndpoint:(nullable NSString *)endpointID
@@ -402,6 +413,11 @@ NSString *_Nullable SZFriendsNearbyFriendDeviceConversation(NSString *_Nullable 
 @interface SZFriendsNearbyService (Delivery)
 - (void)deliverPendingForConversation:(NSString *)conversationID;
 - (void)deliverPendingOnLink:(SZFriendsPeerLink *)link;
+// The link with the device a friend's offer came from (ADR 0016): its answer goes there and its file comes from there.
+// The link carrying the conversation when that device is not known; nil while that device has no live link.
+- (nullable SZFriendsPeerLink *)linkForTransfer:(NSString *)transferID conversation:(NSString *)conversationID;
+// A link with another of the person's devices, standing by: what that device offered is answered and received on it.
+- (void)startStandbyLink:(SZFriendsPeerLink *)link;
 - (BOOL)hasDeliverableEntriesForPerson:(SZFriendsPersonRecord *)person;
 - (void)markConnectingForConversation:(NSString *)conversationID;
 - (void)handleAck:(SZFriendsFrame *)frame onLink:(SZFriendsPeerLink *)link;
@@ -443,6 +459,10 @@ void SZFriendsNearbyRecordEvent(SZFriendsStore *store, NSString *eventKind, NSSt
 @interface SZFriendsNearbyService (Transfers)
 // A link was adopted: one receiver per unfinished inbound transfer, each announcing its durable offset.
 - (void)startTransfersOnLink:(SZFriendsPeerLink *)link;
+// A new session: the files this friend sent that arrived here lately are acknowledged again with Verified.
+- (void)confirmReceivedOnLink:(SZFriendsPeerLink *)link;
+// Their device says a file of ours arrived (an ACK with Verified that this link did not wait for).
+- (void)link:(SZFriendsPeerLink *)link confirmedReceived:(NSString *)transferID;
 - (void)link:(SZFriendsPeerLink *)link receivedChunkFrame:(SZFriendsFrame *)frame;
 - (void)link:(SZFriendsPeerLink *)link receivedProgressFrame:(SZFriendsFrame *)frame;
 - (void)link:(SZFriendsPeerLink *)link receivedDoneFrame:(SZFriendsFrame *)frame;
@@ -470,11 +490,39 @@ void SZFriendsNearbyRecordEvent(SZFriendsStore *store, NSString *eventKind, NSSt
 - (void)joinLane:(SZFriendsPeerLink *)link toHead:(SZFriendsPeerLink *)head;
 // The scheduler asks for a lane on `route` beside `head`: dialed when the friend is sighted there (+Blocks); NO if not.
 - (BOOL)openLaneOfLink:(SZFriendsPeerLink *)head route:(SZFriendsRouteMethod)route;
+// The same, with the dialed lane's id in its group in `*serial`.
+- (BOOL)openLaneOfLink:(SZFriendsPeerLink *)head
+                 route:(SZFriendsRouteMethod)route
+                serial:(nullable uint64_t *)serial;
 // The head is closing while lanes live (ADR 0018 § 6: the group goes on): its lowest live lane takes the group, as the
 // link to adopt in its place; nil when none can (the caller ends the group as before).
 - (nullable SZFriendsPeerLink *)handOverGroupOfLink:(SZFriendsPeerLink *)head;
 // The scheduler's timers while the group sends (and the boost's, while one runs).
 - (void)scheduleBlockTickOnLink:(SZFriendsPeerLink *)link;
+// Whether `head` has a group a lane can join (a friend's exchange, or an own-device sync session's lanes).
+- (BOOL)headTakesLanes:(SZFriendsPeerLink *)head;
+// A lane of `head`'s group closed or its dial failed.
+- (void)laneOfHead:(nullable SZFriendsPeerLink *)head down:(uint64_t)serial;
+@end
+
+// The next lane id (+Blocks): one counter for friends' lanes and own devices'.
+uint64_t SZFriendsTakeLaneSerial(void);
+
+// Lanes with the person's own devices (ADR 0018 § 6 and § 9.6; SZFriendsNearbyService+OwnLanes.m).
+@interface SZFriendsNearbyService (OwnLanes)
+// The sync session with another of our devices just started: a group like a friend's, when it negotiated fast
+// transfers.
+- (void)formOwnLaneGroupOnLink:(SZFriendsPeerLink *)link;
+// A frame on `lane` of an own-device group: YES when it was the lane's own (a copy asked, answered or served there);
+// NO hands it to the head as any lane's frame.
+- (BOOL)ownLane:(SZFriendsPeerLink *)lane receivedFrame:(SZFriendsFrame *)frame;
+// The same on a lane of a friend's group (Get again pulled on lanes): AGAIN WANT BLOCKS served there, a holder's answer,
+// HASHES and PARTs there the lane's, HAVEs to the serve on the lane.
+- (BOOL)friendLane:(SZFriendsPeerLink *)lane receivedFrame:(SZFriendsFrame *)frame;
+// The running pull's scheduler asked for a lane on `route`.
+- (void)pullWantsLane:(SZFriendsRouteMethod)route;
+// A lane that carries copies (an own device's or a friend's), for the log.
+- (void)traceOwnLane:(SZFriendsPeerLink *)lane what:(NSString *)what;
 @end
 
 // The Wi-Fi Direct boost (ADR 0019; SZFriendsNearbyService+Boost.m): a Mac joins a friend's phone's link.

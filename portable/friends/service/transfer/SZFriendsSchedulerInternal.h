@@ -18,6 +18,8 @@ static const double SZFUnheardAfter = 2.5, SZFUnheardAfterBluetooth = 3.5;
 static const double SZFSlowBlockSeconds = 1.0;
 // Units a network lane may hold before its rate is measured (scheduler.rs's NETWORK_FLOOR_UNITS).
 static const uint64_t SZFNetworkFloorUnits = 8;
+// Once measured, a network lane's floor is what it moves in this long (two units at least, eight at most).
+static const double SZFFloorSeconds = 2.0;
 // A silent lane is closed after this long without a byte from the peer.
 static const double SZFCloseSilentAfter = 10;
 // In flight per lane at most.
@@ -33,6 +35,8 @@ static const double SZFWorthALane = 4.0;
 static const double SZFHelpsFromShare = 0.03;
 // A lane slower than the fastest holds at most what the fastest sends in this long (one block at least).
 static const double SZFSlowerLaneSeconds = 1.0;
+// A pull samples a source's rate from the parts that arrived once a sample spans at least this long.
+static const double SZFArrivalSample = 1.0;
 
 // What a route typically does, until a lane on it has measured itself.
 static inline void SZFTypical(SZFriendsRouteMethod route, double *rate, double *rtt) {
@@ -97,8 +101,17 @@ static inline void SZFTypical(SZFriendsRouteMethod route, double *rate, double *
     NSMutableArray<NSArray<NSNumber *> *> *acked;
     double lowSince, lossySince, unofferedSince, retransmits, cpuBoundAt;
     BOOL healthHandled;
+    // A pull's arrivals from it (-arrived:bytes:held:now:): when the current run of arrivals started (-1: none), the
+    // bytes since, and when the last rate sample was taken.
+    double arrivalSince, arrivalSampled;
+    uint64_t arrivalSum;
+    // A pull's bytes arrived toward the blocks it holds, not yet complete (at most inFlight): what is left of them is
+    // what its expected finish counts, so a slow source half way through a block is not taken for one at its start.
+    uint64_t arriving;
 }
+- (uint64_t)outstanding;
 - (double)eta:(uint64_t)bytes;
+- (void)dropBytes:(uint64_t)bytes;
 - (double)silentAfter;
 - (BOOL)working;
 - (double)unheardAfter;
@@ -167,6 +180,7 @@ static inline void SZFTypical(SZFriendsRouteMethod route, double *rate, double *
 - (void)askForLanes:(NSArray<NSNumber *> *)eligible now:(double)now;
 - (void)releaseIfUnplaced:(SZFTransfer *)transfer block:(uint32_t)block;
 - (void)relayStepsAside:(double)now;
+- (void)giveBack:(NSArray<NSNumber *> *)eligible;
 - (BOOL)directReaches:(double)now;
 - (BOOL)relayed:(double)now;
 - (void)goSilent:(SZFriendsLaneID)laneID;

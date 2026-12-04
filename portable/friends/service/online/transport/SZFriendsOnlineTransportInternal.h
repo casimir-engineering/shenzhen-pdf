@@ -86,7 +86,14 @@ NSString *_Nullable SZFriendsOnlineInterfaceAroundTunnel(void);
 - (BOOL)goesAroundOnNetwork:(NSString *)network;
 // What a direct connection that went `around` (or not) on `network` came to: ICE connected, or it ended without.
 - (void)network:(NSString *)network wentAround:(BOOL)around connected:(BOOL)connected;
+// A friend's address is inside the VPN holding the route (SZFriendsOnlineAddressInsideTunnel) and a connection kept
+// around it did not connect: the next one on `network` follows the default route at once.
+- (void)peerInsideTunnelOnNetwork:(NSString *)network;
 @end
+// Whether `address` (IPv4) is on the network of the VPN interface `tunnel`: another device of the same VPN, which a
+// socket kept on the physical interface cannot reach. A point-to-point tunnel address (/32, as WireGuard's) counts
+// as its /24, where such VPNs number their clients.
+BOOL SZFriendsOnlineAddressInsideTunnel(NSString *address, NSString *_Nullable tunnel);
 // The network a connection around `around` is on, for SZFriendsOnlineTunnelMemory: that interface, its IPv4 subnet
 // and the tunnel interface holding the route ("en0 192.168.1.0/24 under utun4"); nil when the interface has no IPv4
 // address. Wi-Fi's network name would need the location permission, which the helper does not ask for.
@@ -149,6 +156,13 @@ NSString *_Nullable SZFriendsOnlineTURNServerURL(id<SZFriendsOnlineRelayCredenti
 
 // Configures the stack once per process (rtcSetThreadPoolSize(1), before any peer connection exists).
 void SZFriendsOnlineConfigureStack(void);
+
+/// usrsctp's BBR module (SCTP_CC_BBR, ext/usrsctp/usrsctplib/netinet/sctp_cc_bbr.c): what this side sends with
+/// (ADR 0026).
+static const int SZFriendsOnlineCongestionControlBBR = 4;
+
+/// The congestion control new associations take, read back from usrsctp, by name, for the log.
+NSString *SZFriendsOnlineCongestionControlName(void);
 // Where blocking libdatachannel teardown runs, off every caller's queue and off the stack's own thread.
 dispatch_queue_t SZFriendsOnlineTeardownQueue(void);
 

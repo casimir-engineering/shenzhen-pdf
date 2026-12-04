@@ -9467,7 +9467,7 @@ static const NSTimeInterval kKeyScrollTickInterval = 1.0 / 60.0;
     [self styleToolbarPanelButton:_minimapToggleButton
                             title:@"Map"
                            active:_minimapVisible
-                          tooltip:_minimapVisible ? @"Hide the minimap" : @"Show the minimap"];
+                          tooltip:[self rightPanelToggleText:NO]];
     _tabStrip.emptyGroups = [self emptyTabGroups]; _tabStrip.tabs = _tabs;
     _tabStrip.selectedIndex = _selectedTabIndex;
     [self updateToolbarOverflow];
@@ -11187,7 +11187,7 @@ static const int kSPDFCursorRegionMaxLinkRects = 512;
 - (void)toggleMinimap:(id)sender {
     (void)sender;
     _minimapPreferredVisible = !_minimapVisible;
-    if (_minimapPreferredVisible) [self prioritizeWorkspaceMap];
+    [self prepareRightPanelShown:_minimapPreferredVisible];
     [self setMinimapActuallyVisible:_minimapPreferredVisible];
     [self persistActiveState];
 }
@@ -13626,7 +13626,7 @@ static NSString* SPDFTranslationBatchScope(NSArray<NSDictionary*>* items, NSUInt
         return hasDoc;
     }
     if (action == @selector(toggleMinimap:)) {
-        menuItem.title = _minimapVisible ? @"Hide Minimap" : @"Show Minimap";
+        menuItem.title = [self rightPanelToggleText:YES];
         menuItem.state = _minimapVisible ? NSControlStateValueOn : NSControlStateValueOff;
         return hasDoc;
     }
@@ -13647,9 +13647,8 @@ static NSString* SPDFTranslationBatchScope(NSArray<NSDictionary*>* items, NSUInt
             [self trimmedSelectedTextForCommand].length > 0;
     if (action == @selector(showSelectionTranslationPanel:))
         return spdf_translation_selection_enabled([self translationContext]);
-    if (action == @selector(copySelection:))
-        return [self trimmedSelectedTextForCommand].length > 0 ||
-               (markdown && [self.activeMarkdownSession selectionContainsImage]);
+    if (action == @selector(copy:)) return !_presentationMode && ([self hasCopyableSelection] || [self canCopyFrontDocument]);
+    if (action == @selector(copySelection:)) return [self hasCopyableSelection];
     if (action == @selector(addComment:)) return [self canAddCommentNow];
     if (action == @selector(editComment:) || action == @selector(deleteComment:)) return [self canEditCommentForSender:menuItem];
     if (action == @selector(rotateClockwise:) || action == @selector(rotateAnticlockwise:))

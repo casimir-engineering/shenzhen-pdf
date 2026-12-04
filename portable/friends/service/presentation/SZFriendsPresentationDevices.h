@@ -19,6 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL connected;               // a session with it is live now
 @property(nonatomic) SZFriendsRouteMethod routeMethod; // that session's route; None without one
 @property(nonatomic, copy, nullable) NSDate *lastSeenAt; // the last session with it; nil: never reached from here
+// Every discovery method that sees it nearby right now (SZFriendsRouteMethod numbers), for its route's words.
+@property(nonatomic, copy, nullable) NSArray<NSNumber *> *foundMethods;
 @end
 
 // A file one of the person's other computers holds and this one does not have yet.
@@ -89,6 +91,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSDictionary<NSString *, id> *)transferWithDevices:(NSDictionary<NSString *, id> *)transfer
                                                  item:(SZFriendsItemFacts *)item
                                                person:(SZFriendsPersonFacts *)person;
+// You's words about the person's other computers: `key` with ".one" and the only other one's name as {device}, else
+// ".phones" once one of them is a phone or tablet, or `key`; `values` fill the rest.
+- (NSString *)youOthersText:(NSString *)key values:(NSDictionary<NSString *, NSString *> *)values;
 // Whether Delete history speaks of every computer (two or more).
 @property(nonatomic, readonly) BOOL deletesOnEveryComputer;
 // A copying file's progress ("Copying, 25 percent").

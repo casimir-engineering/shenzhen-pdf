@@ -96,6 +96,7 @@ static NSString *SZFTraceCloseReason(NSInteger code) {
     case SZFriendsCloseReasonShuttingDown: name = @"shutting down"; break;
     case SZFriendsCloseReasonCodeMismatch: name = @"code mismatch"; break;
     case SZFriendsCloseReasonLaneRefused: name = @"lane refused"; break;
+    case SZFriendsCloseReasonRepeatedDial: name = @"dialed again beside a live session"; break;
     default: name = @"unknown"; break;
     }
     return [NSString stringWithFormat:@"%@ (%ld)", name, (long)code];
@@ -209,7 +210,8 @@ static NSString *SZFTraceByRoute(NSDictionary<NSNumber *, NSNumber *> *byRoute) 
 #pragma mark - Who and how
 
 - (NSString *)traceWhoOfLink:(SZFriendsPeerLink *)link {
-    if (link.ownDevice || link.purpose == SZFriendsLinkPurposeOwnDevice || link.purpose == SZFriendsLinkPurposeJoin) {
+    if (link.ownDevice || link.purpose == SZFriendsLinkPurposeOwnDevice || link.purpose == SZFriendsLinkPurposeJoin ||
+        link.laneHead.ownDevice) {
         return @"own device";
     }
     NSString *conversationID = link.conversationID ?: link.laneHead.conversationID;

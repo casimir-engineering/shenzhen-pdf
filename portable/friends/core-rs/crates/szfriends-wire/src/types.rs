@@ -223,6 +223,10 @@ pub mod tag {
     /// its Name says, as a helper that does not know documents does.
     pub const DOCUMENT: u8 = 54;
     pub const DOCUMENT_PARTS: u8 = 55;
+    /// ACK of a file this side received: u8 1, the file arrived whole and checked. A new session sends it again for
+    /// files that arrived lately, since the ACK that said so may have gone with the session before (ADR 0001,
+    /// Corrections, Received files confirmed again). A helper that does not know it reads a plain ACK.
+    pub const VERIFIED: u8 = 56;
 
     /// The tags only a fast-transfers session carries: never sent to a peer that did not negotiate them.
     pub fn is_fast_transfers(tag: u8) -> bool {
@@ -262,6 +266,8 @@ pub enum CloseReason {
     CodeMismatch = 5,
     /// A lane the responder would not admit (ADR 0018 § 6).
     LaneRefused = 6,
+    /// A device dialing again and again beside a live session with it (ADR 0001 § Session race).
+    RepeatedDial = 7,
 }
 
 impl CloseReason {
@@ -275,6 +281,7 @@ impl CloseReason {
             4 => Some(Self::ShuttingDown),
             5 => Some(Self::CodeMismatch),
             6 => Some(Self::LaneRefused),
+            7 => Some(Self::RepeatedDial),
             _ => None,
         }
     }

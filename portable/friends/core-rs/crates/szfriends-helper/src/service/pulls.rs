@@ -42,12 +42,26 @@ enum Via {
 struct Holder {
     via: Via,
     route: RouteMethod,
+    /// The device's session: itself, or the one whose group this lane is of (own_lanes.rs).
+    head: u64,
+    /// Bytes of its parts written to the copy, for the log.
+    bytes: u64,
     /// Its BLOCKS FOLLOW named the copy's tree: it serves.
     up: bool,
     /// It answered NONE, or its tree is not the copy's: not asked again in this pull.
     out: bool,
     /// Blocks it completed.
     delivered: u32,
+    /// The block it was first asked for (which brings its tree), and when: the planner counts it as asked.
+    probe: Option<(u32, Duration)>,
+}
+
+impl Holder {
+    /// Whether it hears the HAVE that stops a pull: not when out, nor a lane that never served (a released helper
+    /// answers a lane's ask on its session, and the Mac's took a HAVE on a lane it serves nothing on for an error).
+    pub(crate) fn serves_stop(&self, id: u64) -> bool {
+        !self.out && (self.up || self.head == id)
+    }
 }
 
 /// How long a pull waits on silent holders before it asks them again (unstick_pull), doubled for each round nobody
@@ -76,6 +90,10 @@ pub struct PullCopy {
     /// The watchdog's rounds since a holder last sent anything, and when it last asked them again.
     stalls: u32,
     asked_again_at: Option<std::time::Instant>,
+    /// What the friend's devices answered that could not serve it: one said it no longer has the file, one said not
+    /// now. Get again ends as gone only once every holder is out, none said not now, and one said gone.
+    pub(crate) said_gone: bool,
+    pub(crate) said_not_now: bool,
 }
 
 /// The pull running now (one file at a time, as the requesters copy).
@@ -93,8 +111,10 @@ impl PullArea {
     /// computers ("From 2 of your computers").
     pub(crate) fn holders(&self, transfer: &str) -> (u32, u32) {
         self.current.as_ref().filter(|c| c.transfer_id == transfer).map_or((0, 0), |c| {
-            let serving = c.holders.values().filter(|h| h.up && !h.out);
-            serving.fold((0, 0), |(all, own), h| (all + 1, own + u32::from(h.via == Via::Sync)))
+            // A device serving on its session and a lane counts once.
+            let serving: BTreeMap<u64, Via> =
+                c.holders.values().filter(|h| h.up && !h.out).map(|h| (h.head, h.via)).collect();
+            serving.values().fold((0, 0), |(all, own), via| (all + 1, own + u32::from(*via == Via::Sync)))
         })
     }
 }
@@ -240,7 +260,7 @@ impl State {
         if let Some(wire) = super::unhex(&current.transfer_id) {
             let blocks = Geometry::new(current.copy_size(), current.copy.shift()).map_or(1, |g| g.blocks);
             for (holder, state) in &current.holders {
-                if !state.out {
+                if state.serves_stop(*holder) {
                     for frame in frames::have(&wire, &[(0, blocks)], &[]) {
                         self.send_on(*holder, &frame);
                     }
@@ -298,6 +318,8 @@ impl State {
             heard_at: std::time::Instant::now(),
             stalls: 0,
             asked_again_at: None,
+            said_gone: false,
+            said_not_now: false,
         });
         // A copy resumed whole (its map holds every block): nobody needs asking, and nobody would answer with the
         // PART that completes it, so without this it waited on its holders for ever.
@@ -311,11 +333,16 @@ impl State {
     /// answers with its tree.
     fn attach_holders(&mut self) {
         let Some(current) = self.pulls.current.as_ref() else { return };
-        let mut found: Vec<(u64, Via)> = Vec::new();
+        let mut found: Vec<(u64, Via, u64)> = Vec::new();
         if let Origin::Own(file) = &current.origin {
             for (id, exchange) in &self.devices.exchanges {
                 if self.pulls_copies(*id) && file.holders.contains(exchange.peer_key()) {
-                    found.push((*id, Via::Sync));
+                    found.push((*id, Via::Sync, *id));
+                    // Its live lanes (own_lanes.rs: Bluetooth beside a slow route) serve as holders of their own.
+                    let group = self.sessions.groups.by_head.get(id).filter(|g| g.device.is_some());
+                    for (lane, ..) in group.into_iter().flat_map(|g| g.lanes.live()).filter(|(lane, ..)| lane != id) {
+                        found.push((lane, Via::Sync, *id));
+                    }
                 }
             }
         }
@@ -323,11 +350,17 @@ impl State {
             let ids: Vec<u64> = self.sessions.map.keys().copied().collect();
             for id in ids {
                 if self.pulls_copies(id) && self.again_session_conversation(id).as_deref() == Some(friend.as_str()) {
-                    found.push((id, Via::Again));
+                    found.push((id, Via::Again, id));
+                    // Its group's live lanes (own_lanes.rs: one the pull asked for, or one a transfer opened) serve as
+                    // holders of their own; a released helper answers on the session instead.
+                    let group = self.sessions.groups.by_head.get(&id).filter(|g| g.device.is_none());
+                    for (lane, ..) in group.into_iter().flat_map(|g| g.lanes.live()).filter(|(lane, ..)| *lane != id) {
+                        found.push((lane, Via::Again, id));
+                    }
                 }
             }
         }
-        for (id, via) in found {
+        for (id, via, head) in found {
             let Some(current) = self.pulls.current.as_mut() else { return };
             if current.holders.contains_key(&id) {
                 continue;
@@ -336,10 +369,17 @@ impl State {
             let missing = current.copy.missing();
             let probe = nth_block(&missing, current.probes).unwrap_or(0);
             current.probes += 1;
-            current.holders.insert(id, Holder { via, route, up: false, out: false, delivered: 0 });
+            let probe = Some((probe, monotonic_now()));
+            current
+                .holders
+                .insert(id, Holder { via, route, head, bytes: 0, up: false, out: false, delivered: 0, probe });
             let shift = current.copy.shift();
             let transfer = current.transfer_id.clone();
-            self.ask_holder(id, via, &transfer, shift, vec![(probe, 1)]);
+            let block = probe.map_or(0, |(block, _)| block);
+            self.ask_holder(id, via, &transfer, shift, vec![(block, 1)]);
+            if head != id {
+                self.trace_copy_lane(id, "joins the pull as a holder, asked for one block");
+            }
         }
     }
 
@@ -371,10 +411,14 @@ impl State {
                 .iter()
                 .map(|a| match a {
                     PullAction::Want { ranges, .. } => ranges.iter().map(|r| u64::from(r.1)).sum(),
-                    PullAction::Have { .. } => 0,
+                    PullAction::Have { .. } | PullAction::OpenLane { .. } => 0,
                 })
                 .sum();
-            crate::log!("pull {}: planner asks {wants} blocks in {} actions", &transfer[..transfer.len().min(8)], actions.len());
+            crate::log!(
+                "pull {}: planner asks {wants} blocks in {} actions",
+                &transfer[..transfer.len().min(8)],
+                actions.len()
+            );
         }
         for action in actions {
             match action {
@@ -391,6 +435,7 @@ impl State {
                         }
                     }
                 }
+                PullAction::OpenLane { route } => self.pull_wants_lane(route),
             }
         }
     }

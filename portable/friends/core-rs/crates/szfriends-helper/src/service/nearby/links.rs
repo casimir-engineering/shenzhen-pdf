@@ -30,7 +30,8 @@ pub enum Purpose {
     Join,
     /// IK to another of our own devices, to sync.
     OwnDevice,
-    /// IK to a friend's device we have a live first session with: one more lane of its group (ADR 0018 § 6).
+    /// IK to a friend's device, or another of our own (own_lanes.rs), we have a live first session with: one more lane
+    /// of its group (ADR 0018 § 6).
     Lane,
 }
 
@@ -172,7 +173,12 @@ impl State {
             dial_key: Some(plan.dial_key.clone()),
             request_token: plan.request_token,
             attempt_key: plan.attempt_key.clone(),
-            race_name: if plan.purpose == Purpose::OwnDevice { plan.conversation.clone() } else { None },
+            // Another of our devices, or a lane to one (own_lanes.rs): the name the log knows it by.
+            race_name: if matches!(plan.purpose, Purpose::OwnDevice | Purpose::Lane) {
+                plan.conversation.clone()
+            } else {
+                None
+            },
             created_at: unix_now(),
             // The session that creates a friendship runs the code exchange: our XX request, or our IK callback.
             creates_friendship: plan.purpose == Purpose::Request
@@ -367,7 +373,10 @@ impl State {
             Rival::OtherDevice => {
                 // both stay: this one stands by (ADR 0016)
                 let current = self.sessions.live_for(conversation);
-                return self.trace_race(id, current, "both stay (another of their devices)");
+                self.trace_race(id, current, "both stay (another of their devices)");
+                // What that device offered is answered and received on this one.
+                self.resume_incoming(id, conversation);
+                return self.deliver_pending(id);
             }
             Rival::Same(current) => current,
         };
@@ -377,6 +386,8 @@ impl State {
                 self.supersede(current);
                 self.adopt(id);
             }
+            // one dial too many from a device with a live session here is refused, so it backs off (repeated.rs)
+            Some(false) | None if self.refuse_repeated_dial(id, current) => {}
             Some(false) => {
                 self.trace_race(id, Some(current), "new one loses, superseded");
                 self.supersede(id);

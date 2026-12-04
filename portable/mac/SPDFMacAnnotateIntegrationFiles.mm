@@ -10,9 +10,11 @@
 #import "SPDFMacAnnotateCanvasView.h"
 #import "SPDFMacAnnotateImageIO.h"
 #import "SPDFMacAnnotateOperations.h"
+#import "SPDFMacAnnotatePaletteSupport.h"
 #import "SPDFMacAnnotateSessionPrivate.h"
 #import "SPDFMacFillController.h"
 #import "SPDFMacModels.h"
+#import "SPDFMacWorkspacePanels.h"
 
 // The Save panel's format popup: the panel's file type and name follow the choice.
 @interface SPDFAnnotateFormatPicker : NSObject
@@ -285,6 +287,39 @@ static const CGFloat kSPDFAnnotateLayersSlotWidth = 252;
     [self setMinimapActuallyVisible:shown ? YES : _minimapPreferredVisible];
     _minimapView.alphaValue = shown ? 0 : 1;  // the panel is what shows in the slot
     dispatch_async(dispatch_get_main_queue(), ^{ [self annotateRefit]; });  // once the panel has its size
+}
+
+// While Annotate is on, the right panel is the Layers panel's place: its hide button and View > Hide/Show act on it.
+- (BOOL)annotateRightPanelHoldsLayers {
+    SPDFMacFillController* controller = [self existingFillController];
+    SPDFAnnotateDocumentKind kind = SPDFAnnotateCurrentKind(controller);
+    return [controller isShowing] && kind != SPDFAnnotateDocumentNone && kind != SPDFAnnotateDocumentText;
+}
+
+- (BOOL)annotateRightPanelShowsLayers {
+    return SPDFAnnotateLayersPanelShown([self existingFillController]);
+}
+
+// -toggleMinimap: before the right panel shows or hides: in Annotate the Layers panel holds that place and would take it
+// straight back, so it is hidden or shown instead.
+- (void)prepareRightPanelShown:(BOOL)show {
+    if (show) [self prioritizeWorkspaceMap];
+    if ([self annotateRightPanelHoldsLayers]) [self annotateShowLayersInRightPanel:show];
+}
+
+// The hide button's tooltip and the View menu item's title: for the Layers panel while it is the right panel's.
+- (NSString*)rightPanelToggleText:(BOOL)menu {
+    BOOL shown = _minimapVisible;
+    BOOL layers = shown ? [self annotateRightPanelShowsLayers] : [self annotateRightPanelHoldsLayers];
+    if (menu) return shown ? (layers ? @"Hide Layers" : @"Hide Minimap") : (layers ? @"Show Layers" : @"Show Minimap");
+    return shown ? (layers ? @"Hide the Layers panel" : @"Hide the minimap")
+                 : (layers ? @"Show the Layers panel" : @"Show the minimap");
+}
+
+- (void)annotateShowLayersInRightPanel:(BOOL)show {
+    SPDFMacFillController* controller = [self existingFillController];
+    if (!controller || SPDFAnnotateLayersPanelShown(controller) == show) return;
+    SPDFAnnotateToggleLayersPanel(controller);
 }
 
 - (NSView*)annotateLayersSlot {

@@ -49,8 +49,27 @@ static NSString* SPDFAnnotateSettingsPath(void) {
         if ([saved[@"view"] isKindOfClass:[NSDictionary class]]) [_view addEntriesFromDictionary:saved[@"view"]];
         if ([saved[@"customColors"] isKindOfClass:[NSArray class]]) _custom = saved[@"customColors"];
         _importedFillSign = [saved[@"importedFillSign"] boolValue];
+        if ([saved[@"version"] integerValue] < 2) [self forgetDrawnSizes];
     }
     if (!_importedFillSign) [self importFillSign];
+}
+
+// Sizes kept before they followed the picture's size (version 1) were as drawn, often chosen larger to show on a big
+// picture: kept now, they would draw that many times larger again (SPDFMacAnnotateSizes.mm). The brushes', pencil's,
+// eraser's and shapes' go back to their defaults once; the pen's and arrow's (points, as on PDFs) stay.
+- (void)forgetDrawnSizes {
+    for (NSString* tool in _tools.allKeys) {
+        NSMutableDictionary* options = [_tools[tool] mutableCopy];
+        if ([tool isEqual:@"shape"] && [options[@"outline"] isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary* outline = [options[@"outline"] mutableCopy];
+            [outline removeObjectForKey:@"width"];
+            options[@"outline"] = outline;
+        } else if ([tool isEqual:@"pencil"] || [tool isEqual:@"eraser"] || SPDFAnnotateBrushIndex(tool) > 0) {
+            [options removeObjectForKey:@"size"];
+        }
+        _tools[tool] = options;
+    }
+    [self scheduleWrite];
 }
 
 // Fill & Sign's pen colour and width and eraser choice become the Pen's, Arrow's and Eraser's, once.
@@ -76,6 +95,7 @@ static NSString* SPDFAnnotateSettingsPath(void) {
     if (line.count) {
         _tools[@"pen"] = line;
         _tools[@"arrow"] = line;
+        _tools[@"double_arrow"] = line;
     }
     NSMutableDictionary* eraser = [NSMutableDictionary dictionary];
     if ([old[@"eraser"] isKindOfClass:[NSString class]]) eraser[@"eraser"] = [old[@"eraser"] isEqual:@"parts"] ? @"pixels" : @"lines";
@@ -143,7 +163,7 @@ static NSString* SPDFAnnotateSettingsPath(void) {
 }
 
 - (void)write {
-    NSDictionary* all = @{@"version" : @1, @"tools" : _tools, @"view" : _view, @"customColors" : self.customColors,
+    NSDictionary* all = @{@"version" : @2, @"tools" : _tools, @"view" : _view, @"customColors" : self.customColors,
                           @"importedFillSign" : @(_importedFillSign)};
     NSData* data = [NSJSONSerialization dataWithJSONObject:all options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
                                                      error:NULL];
@@ -168,7 +188,7 @@ static BOOL SPDFAnnotateToolFor(NSString* name, SPDFAnnotateTool* tool, NSIntege
         @"pen" : @(SPDFAnnotateToolPen), @"arrow" : @(SPDFAnnotateToolArrow), @"pencil" : @(SPDFAnnotateToolPencil),
         @"fill" : @(SPDFAnnotateToolFill), @"text_box" : @(SPDFAnnotateToolTextBox), @"eraser" : @(SPDFAnnotateToolEraser),
         @"color_picker" : @(SPDFAnnotateToolColorPicker), @"magnifier" : @(SPDFAnnotateToolMagnifier),
-        @"shape" : @(SPDFAnnotateToolShape),
+        @"shape" : @(SPDFAnnotateToolShape), @"double_arrow" : @(SPDFAnnotateToolDoubleArrow),
     };
     if (tools[name]) {
         *tool = (SPDFAnnotateTool)[tools[name] integerValue];
@@ -184,16 +204,16 @@ static BOOL SPDFAnnotateToolFor(NSString* name, SPDFAnnotateTool* tool, NSIntege
 // On a PDF, Fill & Sign's own tools stay Fill & Sign's: the overlay keeps every event for them as today.
 static void SPDFAnnotateChooseFillTool(SPDFMacFillController* controller, NSString* name, NSDictionary* options) {
     SPDFMacFillDrawingStyle* style = [SPDFMacFillDrawingStyle sharedStyle];
-    if ([name isEqual:@"pen"] || [name isEqual:@"arrow"]) {
+    if (SPDFAnnotateIsLineToolName(name)) {
         spdf_paint_color color;
         if (SPDFAnnotateParseHex(options[@"color"], &color)) {
             SPDFFillRGB rgb = {((color >> 24) & 0xFF) / 255.0f, ((color >> 16) & 0xFF) / 255.0f, ((color >> 8) & 0xFF) / 255.0f};
             NSInteger index = [SPDFMacFillDrawingStyle indexOfColor:rgb];
             if (index >= 0) style.colorIndex = index;
         }
-        NSInteger width = [SPDFMacFillDrawingStyle indexOfWidth:[options[@"width"] doubleValue]];
-        if (width >= 0) style.widthIndex = width;
-        [controller chooseTool:[name isEqual:@"pen"] ? SPDFFillToolPen : SPDFFillToolArrow];
+        [controller chooseTool:[name isEqual:@"pen"]     ? SPDFFillToolPen
+                               : [name isEqual:@"arrow"] ? SPDFFillToolArrow
+                                                         : SPDFFillToolDoubleArrow];
     } else if ([name isEqual:@"eraser"]) {
         // Choosing Fill & Sign's Eraser again turns its kind over (chooseTool:): set so it ends as the options say.
         BOOL parts = [options[@"eraser"] isEqual:@"pixels"];
@@ -265,6 +285,9 @@ NSDictionary* SPDFAnnotateApplyPaletteOperation(SPDFMacFillController* controlle
     session.brush = brush;
     if (tool == SPDFAnnotateToolShape && [merged[@"shape"] isKindOfClass:[NSString class]]) session.shape = merged[@"shape"];
     if (tool == SPDFAnnotateToolEraser) session.eraserPixels = [merged[@"eraser"] isEqual:@"pixels"];
+    // Fill & Sign's pen draws and shows any width the Size slider gives (points on a PDF, in proportion on a picture).
+    if (tool == SPDFAnnotateToolPen || SPDFAnnotateToolIsArrow(tool))
+        [[SPDFMacFillDrawingStyle sharedStyle] setWidthPoints:[merged[@"width"] doubleValue]];
     if (active && kind == SPDFAnnotateDocumentPDF) SPDFAnnotateChooseFillTool(controller, toolName, merged);
     return @{@"ok" : @YES, @"tool" : toolName, @"options" : merged};
 }

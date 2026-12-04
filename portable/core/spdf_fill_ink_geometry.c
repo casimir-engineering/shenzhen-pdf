@@ -214,13 +214,21 @@ int spdf_ink_inside_rect(const spdf_fill_point* points, int count, float half_wi
 
 void spdf_ink_arrow_head(spdf_fill_point tail, spdf_fill_point tip, float width, spdf_fill_point out[3]) {
     float dx = tail.x - tip.x, dy = tail.y - tip.y, len = hypotf(dx, dy);
-    float barb = fminf(fmaxf(4.0f + 3.0f * width, 6.0f), 24.0f);
+    float barb = fmaxf(4.0f + 3.0f * width, 6.0f); /* in proportion to the line, however thick */
     float c = cosf(28.0f * 3.14159265f / 180.0f), s = sinf(28.0f * 3.14159265f / 180.0f);
     if (len < 1e-6f) dx = -1, dy = 0, len = 1;
     dx /= len, dy /= len; /* from the tip back along the shaft */
     out[0] = pt(tip.x + barb * (dx * c - dy * s), tip.y + barb * (dx * s + dy * c));
     out[1] = tip;
     out[2] = pt(tip.x + barb * (dx * c + dy * s), tip.y + barb * (-dx * s + dy * c));
+}
+
+int spdf_ink_arrow_heads(spdf_fill_point tail, spdf_fill_point tip, float width, int double_headed,
+                         spdf_fill_point out[6]) {
+    spdf_ink_arrow_head(tail, tip, width, out);
+    if (!double_headed) return 3;
+    spdf_ink_arrow_head(tip, tail, width, out + 3);
+    return 6;
 }
 
 /* -- erasing ------------------------------------------------------------------------------------------------------ */
@@ -336,6 +344,8 @@ int spdf_ink_erase(const spdf_fill_point* line, int count, const spdf_fill_point
         }
     }
     out->last_run_keeps_end = b.in_run && end_run(&b);
+    out->first_run_keeps_start = b.ok && out->run_count > 0 && out->points[0].x == line[0].x &&
+                                 out->points[0].y == line[0].y;
     if (!b.ok) {
         spdf_ink_free_runs(out);
         return 0;

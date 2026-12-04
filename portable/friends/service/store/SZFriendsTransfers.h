@@ -313,6 +313,11 @@ typedef NS_ENUM(NSInteger, SZFriendsReceivedSource) {
 - (NSUInteger)pendingIncomingOfferCountForConversation:(NSString *)conversationID;
 // Inbound transfers still Receiving: on every new session the recipient sends PROGRESS for each (ADR 0001).
 - (NSArray<SZFriendsTransferRecord *> *)unfinishedIncomingTransfersForConversation:(NSString *)conversationID;
+// Inbound transfers Received since `since` (Unix seconds), newest first, at most `limit`: a new session confirms them
+// again (ADR 0001, Corrections, Received files confirmed again).
+- (NSArray<SZFriendsTransferRecord *> *)recentlyReceivedIncomingTransfersForConversation:(NSString *)conversationID
+                                                                                   since:(NSTimeInterval)since
+                                                                                   limit:(NSUInteger)limit;
 
 // This person's answers. Accept checks that the file fits (DiskFull leaves the offer waiting) and, when automatic,
 // that the switch is still on and no key change is pending; Stale when the offer is no longer waiting.
@@ -340,7 +345,8 @@ typedef NS_ENUM(NSInteger, SZFriendsReceivedSource) {
                        error:(NSError **)error;
 - (BOOL)peerCancelledTransfer:(NSString *)transferID fromConversation:(NSString *)conversationID
                         error:(NSError **)error;
-// Their Mac verified our file: Delivered, and the outgoing snapshot is deleted.
+// Their Mac verified our file: Delivered, and the outgoing snapshot is deleted. From Offered too, when their device
+// confirms a file it holds on a later session and their answer was lost as well.
 - (BOOL)peerVerifiedTransfer:(NSString *)transferID fromConversation:(NSString *)conversationID
                        error:(NSError **)error;
 - (BOOL)setMeasuredBytesPerSecond:(double)bytesPerSecond forTransfer:(NSString *)transferID
@@ -483,6 +489,19 @@ typedef NS_ENUM(NSInteger, SZFriendsBlockPartResult) {
 - (uint64_t)freeBytesForReceiving;
 // The received view: incoming files in state Received whose published file still exists, newest first.
 - (NSArray<SZFriendsReceivedFile *> *)receivedFilesWithLimit:(NSUInteger)limit;
+@end
+
+// A received file the person moved in Finder, or whose folder they moved, is still theirs: each received file keeps a
+// bookmark (received-bookmarks.plist in the state directory, never synced), and when the file is no longer where it
+// was saved the row's path follows it to where it is now. A file in the Trash, deleted, or moved to another disk is
+// not followed: the item then says it was moved or deleted, as before (ADR 0016). The person's own files are followed
+// the same way: a copy from another of their computers (received_path) and the file one was sent from (source_path).
+@interface SZFriendsTransfers (ReceivedMoves)
+// `transfer` as it is now: the same record while its files are where they were (remembered the first time), or a
+// copy at the files' new paths, already written to the store. An incoming file not yet received: as is.
+- (SZFriendsTransferRecord *)followReceivedFile:(SZFriendsTransferRecord *)transfer;
+// The same for a row read without its record: the file's new path, or nil when it did not move or cannot be found.
+- (nullable NSString *)followReceivedFileWithID:(NSString *)transferID path:(NSString *)path;
 @end
 
 NS_ASSUME_NONNULL_END

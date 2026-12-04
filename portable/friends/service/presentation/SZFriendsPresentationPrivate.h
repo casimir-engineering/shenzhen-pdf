@@ -117,6 +117,8 @@ NSDictionary<NSString *, NSString *> *SZFriendsEnglishCatalogDevices(void);  // 
 - (NSDictionary<NSString *, id> *)removeConfirmForPerson:(SZFriendsPersonFacts *)person;
 // The list row's menu, for clients that declared list.menu (+Rows).
 - (NSArray<NSDictionary<NSString *, id> *> *)rowMenuForPerson:(SZFriendsPersonFacts *)person;
+// Whether rows carry `found` (the client declared nearby.found) (+Rows).
+- (BOOL)showsFound;
 // The row with `found` for clients that declared nearby.found, and "Found over ..." at the end of its spoken label
 // when something sees the person; the row as it was for other clients (+Rows).
 - (NSDictionary<NSString *, id> *)row:(NSDictionary<NSString *, id> *)row
@@ -144,9 +146,16 @@ typedef NS_ENUM(NSInteger, SZFriendsShownRoute) {
 - (NSDictionary<NSString *, id> *)routeForPerson:(SZFriendsPersonFacts *)person;
 - (nullable NSString *)routeLabelForPerson:(SZFriendsPersonFacts *)person;
 - (nullable NSString *)spokenRouteForPerson:(SZFriendsPersonFacts *)person;
+// The same with `allWays` NO: the session's own way alone, for a row whose "found" already names every way it is seen
+// nearby (nearby.found), so the row neither says the ways twice nor reads aloud more than it shows.
+- (NSDictionary<NSString *, id> *)routeForPerson:(SZFriendsPersonFacts *)person allWays:(BOOL)allWays;
+- (nullable NSString *)spokenRouteForPerson:(SZFriendsPersonFacts *)person allWays:(BOOL)allWays;
 // PROTOCOL.md type.route for a live session that is not with a friend (one of the person's own computers, a code
 // being checked): nearby or online by its method; nil for None.
 - (nullable NSDictionary<NSString *, id> *)routeForLiveMethod:(SZFriendsRouteMethod)method;
+// The same, its words naming every other way it is seen nearby right now too (`found`: SZFriendsRouteMethod numbers).
+- (nullable NSDictionary<NSString *, id> *)routeForLiveMethod:(SZFriendsRouteMethod)method
+                                                        found:(nullable NSArray<NSNumber *> *)found;
 // The catalog key of something outgoing that is still waiting to go (`family` "message.status", "preview.status" or
 // "transfer.status"): ".connecting" while an online attempt runs, ".queued_online" when friends are reached online
 // too, ".queued" otherwise.

@@ -1,6 +1,8 @@
 // Store records to presentation facts, computed once per publish pass (SZFriendsHelperFacts.h).
 
 #import "service/helper/SZFriendsHelperFacts.h"
+
+#include <sys/stat.h>
 #import "service/helper/SZFriendsHelperLinks.h"
 #import "service/store/SZFriendsStoreLinks.h"
 #import "service/store/SZFriendsStoreSync.h"
@@ -47,6 +49,8 @@ SZFriendsItemFacts *SZFriendsItemFactsFromRecord(SZFriendsItemRecord *record, SZ
     facts.outboxWritten = record.outboxWritten;
     if (record.kind == SZFriendsItemKindTransfer && record.transferID != nil) {
         SZFriendsTransferRecord *transfer = [services.transfers transferWithID:record.transferID];
+        // A received file the person moved in Finder is where it is now, not missing (SZFriendsTransfers ReceivedMoves).
+        if (transfer != nil) transfer = [services.transfers followReceivedFile:transfer];
         facts.transferID = record.transferID;
         if (transfer != nil) {
             facts.fileName = transfer.fileName;
@@ -73,13 +77,34 @@ SZFriendsItemFacts *SZFriendsItemFactsFromRecord(SZFriendsItemRecord *record, SZ
                     case SZFriendsSavedPlaceKept: break;
                 }
             }
-            // Moved or deleted by the person (ADR 0016): no path; the item says where the file still is.
-            BOOL copyHere = transfer.receivedPath.length > 0 &&
-                            (transfer.outgoing || transfer.state == SZFriendsTransferStateReceived);
-            // A received document is its folder now, no longer the archive's bytes: here while its document is.
-            BOOL documentHere = transfer.document && !transfer.outgoing &&
-                                SZFriendsReceivedDocumentIsHere(transfer.receivedPath);
-            if (copyHere && !documentHere && SZFriendsSyncLocalPathOfTransfer(transfer) == nil) {
+            // Moved or deleted by the person (ADR 0016): no path; the item says where the file still is. A file sent to
+            // You here counts too once its bytes are no longer here (the file it was sent from moved or changed).
+            BOOL you = transfer.outgoing && [record.conversationID isEqualToString:@"you"];
+            BOOL copyHere = you || (transfer.receivedPath.length > 0 &&
+                                    (transfer.outgoing || transfer.state == SZFriendsTransferStateReceived));
+            // A received file is here while it is where it was saved (or where the person moved it, followed above),
+            // whatever its size: one the person edited is theirs, not gone. Whether it still holds the bytes as sent,
+            // for the person's other computers and Get there, is SZFriendsSyncLocalPathOfTransfer's own question. A
+            // received document is its folder now, no longer the archive's bytes: here while its document is.
+            BOOL receivedHere = !transfer.outgoing && SZFriendsReceivedDocumentIsHere(transfer.receivedPath);
+            // One of the person's own You files is here the same way while a file is where its copy was saved or where
+            // it was sent from (followed above), edited or not: it opens there. Edited, it no longer holds the bytes as
+            // sent, which only their other devices' Download here needs.
+            NSString *ownHere = nil;
+            if (you) {
+                for (NSString *path in @[ transfer.receivedPath ?: @"", transfer.sourcePath ?: @"" ]) {
+                    struct stat info;
+                    if (path.length && lstat(path.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode)) {
+                        ownHere = path;
+                        break;
+                    }
+                }
+                if (ownHere != nil) {
+                    facts.localPath = ownHere;
+                    facts.changedSinceSent = SZFriendsSyncLocalPathOfTransfer(transfer) == nil;
+                }
+            }
+            if (copyHere && !receivedHere && ownHere == nil && SZFriendsSyncLocalPathOfTransfer(transfer) == nil) {
                 facts.fileMissing = YES;
                 facts.localPath = nil;
                 facts.savedToDownloads = NO;
@@ -129,8 +154,9 @@ SZFriendsItemFacts *SZFriendsItemFactsFromRecord(SZFriendsItemRecord *record, SZ
                 facts.transferState = file.state;
                 facts.fileTypeIdentifier = SZFriendsTypeIdentifierForFileName(file.fileName);
                 facts.transferRoute = SZFriendsRouteMethodNone;
-                // Received on another computer, and no computer of the profile holds it any more.
-                facts.fileMissing = !file.outgoing && file.state == SZFriendsTransferStateReceived &&
+                // Received on another computer, or sent to You there, and no computer of the profile holds it any more.
+                BOOL you = file.outgoing && [record.conversationID isEqualToString:@"you"];
+                facts.fileMissing = (you || (!file.outgoing && file.state == SZFriendsTransferStateReceived)) &&
                                     ![services.nearby anotherComputerHoldsFile:file];
             }
         }

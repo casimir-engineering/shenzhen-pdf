@@ -174,6 +174,17 @@ header `friends/service/session/SZFriendsSession.h` holds the numbers.
 - **CLOSE reasons.** CLOSE carries a reason byte, for logs on both sides: 0 normal, 1 protocol error, 2 superseded
   (lost the session race), 3 expired (24 hours, redial), 4 shutting down (helper exit, handover, Friends turned
   off), 5 comparison-code commitment failed. The values are wire values and are never renumbered.
+- **Repeated dials beside a live session** (recorded 2026-12-03). A helper dials a friend's device while no session
+  with any of that person's devices carries the conversation, or to move the one with that same device to a faster
+  route. A session with another of their devices says nothing about this one's routes: a dial "faster" than it only
+  stands by beside it (ADR 0016), and was dialed again at every sighting. A helper of 26.11.29-1 or earlier still
+  does so, and redials at once after each CLOSE 2, so a responder counts the dials from one device that lose the race
+  to, or double, a live session with it: from the third, each within 10 minutes of the one before closes with
+  CLOSE reason 7 (repeated dial) instead. Every release counts any reason but 2 and 3 as a short session and backs
+  off (1 s doubling to 5 minutes), and the live session carries on. Seen on 2026-12-03: a protocol 1 friend
+  redialed the owner's Mac 25 times a second for six hours, each dial closed as superseded beside the Mac's own
+  session with it; the interop harness gives the same loop when that friend keeps a Bluetooth session with the
+  owner's other device.
 - **Handshake timeout.** A handshake that has not gone live 10 seconds after it started closes, so a silent or
   trickling peer cannot hold a listener's connection (review item 4, work before authentication).
 - **REQUEST_BY_ID signature.** The requester signs with its Ed25519 identity key, domain `"SZFriends request v1"`,
@@ -186,6 +197,16 @@ header `friends/service/session/SZFriendsSession.h` holds the numbers.
   an ACK carrying the transfer's id, the same id as its OFFER. Expected ACKs that share an id are matched oldest
   first, and only within the session that sent the frames they acknowledge, so an ACK never settles an item another
   session or another friend sent.
+- **Received files confirmed again** (recorded 2026-12-04). The ACK that says a file arrived goes once, on the
+  session with the device that offered it. When that session drops right after the last block, or the check before
+  saving ends after it closed, nothing else tells the sender: the recipient sends no PROGRESS or WANT for a file it
+  holds, so the sender's card stayed on "still sending" for good. So on every new session with a friend (the one
+  carrying the conversation and those standing by with their other devices), the recipient sends the ACK again for
+  each file from them it received in the last 30 days, at most 64, newest first, with Verified (tag 56, one byte, 1):
+  to the device that offered it when the helper knows which, else on each session. A sender that receives an ACK it
+  was not waiting for, with Verified, for its own offer to that friend still Sending (or Offered, when the answer
+  was lost too) marks it Delivered and drops its snapshot; any other is ignored. Released helpers ignore the
+  unknown tag and the ACK alike (a Rust one settles a file it sent by blocks, as before), so nothing changes for them.
 - **Crossed requests.** When two people send each other a request before either answers, each side takes the
   other's request as the acceptance of its own: both become friends at once, and the request session runs the
   comparison-code exchange as for any first contact.

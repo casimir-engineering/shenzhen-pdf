@@ -9,7 +9,7 @@ schema change), the transfer engine in both helpers (Objective-C `service/transf
 contract: PROTOCOL.md § Fast transfers. Measurements, every idea weighed and the work packages: the journal,
 `portable/docs/journals/shenzhen-friends/2026-10-29-fast-transfers.md`. Amended by ADR 0020 (the relay, last resort
 only): the relay takes no block while a direct lane reaches the peer, gives back what it holds when one comes up, and a
-transfer's leaves go on the best-ranked lane.
+transfer's leaves go on the best-ranked lane. Amended by ADR 0025 (lanes for pulls): § 6 and § 9.6 below.
 
 ## Context
 
@@ -228,6 +228,10 @@ room (LAN, direct Wi-Fi, 10 GbE, a fast Internet path). Never more than one on t
 their own cipher state and thread, which is how one transfer uses several cores. Data channels in one peer connection
 share one SCTP association and so one congestion controller: more of them add cores, not shares of the path.
 
+**Amended by ADR 0025.** The sync session with another of the person's devices forms a group too (Bluetooth lanes
+only, either side dials, crossed lanes admitted, no promotion), and a pull dials lanes to its holders; WANT BLOCKS
+asked on a lane is served on that lane, and its answers, HASHES, PARTs and HAVEs stay on it.
+
 ### 7. Scheduling across lanes and the congestion-control choice
 
 The scheduler's unit is a **slice**: 256 KiB, a quarter of a 1 MiB block (16 pieces, § 3); "block" below means a
@@ -245,6 +249,10 @@ and the relay at least two (amended 2026-11-27). Why: the rate is the peak of wh
 of exactly twice what it delivered the cap could only confirm the rate it had: a lane that started at two slices on a
 Wi-Fi with a 12 to 20 ms round trip, or that dipped once and measured its round trip with full queues, stayed below
 what the route carries. One slice of headroom lets the window grow until the path, not the cap, is the limit.
+Once a network lane is measured, its floor is what it moves in 2 s, from two to eight units, and a lane holding more
+than its cap beside another lane that may take blocks gives back its newest blocks not yet sent whole (amended
+2026-12-03). Why: a 25 KB/s LAN given eight 1 MiB blocks before its rate was known sat on five minutes of the file
+while Bluetooth beside it idled; it delivered one block in a 107 s copy that Bluetooth carried alone.
 
 **Congestion control is the transport's.** Every lane rides something that already has it: TCP (CUBIC by default on
 macOS, Linux, Windows, Android, iOS), SCTP in usrsctp, L2CAP credits. A second loop of our own on top would fight it;
@@ -259,6 +267,9 @@ halves its window at every loss and spends its time climbing back, while two los
 keep more of the link busy (what LocalSend gets from its parallel connections); on a clean link a second connection
 only splits the same bandwidth and is closed again by the 10 % rule.
 
+**Amended by ADR 0026.** SCTP's congestion control on Internet routes (direct and the relay) is BBR, a module added to
+the vendored usrsctp, not usrsctp's default RFC 4960 (Reno); TCP and Bluetooth are unchanged.
+
 **Losing a lane.** When a lane closes, every block assigned to it and not in a HAVE goes back to the front of the
 missing set and is assigned at once to the remaining lanes; parts of it that did arrive stay where they are and the
 block is simply completed by whichever copy finishes. **A silent lane** is one with blocks assigned that, for longer than
@@ -268,6 +279,15 @@ without a byte from the peer. So losing Bluetooth range costs at most about 2 s 
 the transfer. **Endgame:** when nothing is left unassigned, blocks still in flight on a lane that would finish later than
 another lane could are sent there too; the first complete copy wins and the other is dropped. The waste is bounded by
 one lane's window.
+
+**A pull's sources (§ 9.6, amended 2026-12-03).** The receiver drives the scheduler, so its lanes are measured from
+what arrives. Parts that reach the copy count toward the blocks their source holds, so a source half way through a
+block is expected to finish its remainder, not the whole block again. Its rate is the mean over the run of arrivals,
+sampled every second (the best of one-second samples read a paced radio 20 % fast). Any bytes from the source keep it
+from going silent, before a part is whole: a 48 KiB part takes 2 s at 25 KB/s. A block's round trip runs from its ask,
+or from the source's previous block if that was later, less the block's own time at the source's rate. The block asked
+of a source before it served (the ask that brings its tree) is that source's first block and is never asked of it
+again: asked twice, a holder sends it twice from its start.
 
 **§ 7.2: A lane that degrades** (2026-11-27, `transfer/scheduler_health.rs`, `SZFriendsScheduler+Health.m`). A
 network lane whose acknowledged rate over the last second stays under half its 10 s peak for 3 s, while it had blocks
@@ -288,11 +308,15 @@ every minor knows and ignores) after 1 s without sending anything, so the other 
 session that carries a transfer and has heard nothing for 8 s (12 s on Bluetooth) is closed locally, and the route
 racer dials again. Against a released peer, which sends no PING, the same rule uses what it must send: a sender that
 has received no PROGRESS for sent bytes for 8 s, or a receiver that has received no CHUNK for 8 s since its last
-PROGRESS, closes and redials. This fixes the measured 45-second (and longer) stall for every pair, old or new.
+PROGRESS, closes and redials. This fixes the measured 45-second (and longer) stall for every pair, old or new. A pull
+(§ 9.6) watches each holder session it asked for blocks that have not arrived the same way (amended 2026-12-03):
+before, a holder whose route went silent kept its session until the route came back, and the copy waited.
 
 **Bluetooth beside a slow network.** Bluetooth stays last in the route order for sessions and messages. In a group it
 becomes a lane for PARTs when another lane's measured rate is below 4 MB/s, and keeps blocks only while the
-scheduler expects it to finish them before the faster lane; it never carries the last blocks unless it is the only lane.
+scheduler expects it to finish them before the faster lane. In the endgame it takes second copies like any lane that
+may take blocks (amended 2026-12-03: beside a 25 KB/s network it is the faster lane, and the last block left on the
+network would take 40 s while it idles).
 
 **The relay, last (ADR 0020).** The relay takes blocks only while no direct lane reaches the peer (open, and heard from
 within 2.5 s, 3.5 s on Bluetooth): a slow or briefly silent direct lane keeps it out. The moment one reaches it, what
@@ -391,7 +415,9 @@ Each with its cost and benefit; the journal keeps the full list, including those
    The receiver drives § 7's scheduler with each holder as a lane (`transfer/pull.rs`): a block it gives a holder is
    asked of it (WANT BLOCKS), a block that completes is credited to the holder whose part completed it, a copy the
    scheduler cancels is reported to that holder in a HAVE, and a holder that leaves gives its blocks back. Every
-   holder must announce the same root in BLOCKS FOLLOW. Nothing new on the wire.
+   holder must announce the same root in BLOCKS FOLLOW. Nothing new on the wire. Amended by ADR 0025: when the
+   scheduler asks for a lane, the puller dials one (Bluetooth to an own device, by § 6's rules to a friend), and each
+   live lane of a holder's group is a holder of its own.
 7. **Apple's peer-to-peer Wi-Fi (kept, tuned in WP3).** AWDL is already used where available. It shares the radio with
    the infrastructure network by time-slicing, so a lane on each rarely beats one: the scheduler measures, and an AWDL
    lane is opened beside a LAN lane only when the LAN lane is below 25 MB/s. Wi-Fi Aware on iPhone and Android is noted

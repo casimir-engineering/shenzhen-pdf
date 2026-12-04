@@ -42,6 +42,8 @@ pub struct Sessions {
     pub map: HashMap<u64, Session>,
     /// Lanes and their groups (ADR 0018 § 6, `lanes.rs`).
     pub groups: super::lanes::Groups,
+    /// A friend's offers, by transfer id: the identity of their device that sent each (ADR 0016), this run only.
+    pub offer_devices: HashMap<String, [u8; 32]>,
     next: u64,
 }
 
@@ -69,6 +71,28 @@ impl Sessions {
                     && !s.channel.is_closed()
             })
             .map(|(id, _)| *id)
+    }
+
+    /// The session with the device a friend's offer came from (ADR 0016): its answer goes there and its file comes from
+    /// there. The one carrying the conversation when that device is not known; none while that device has no session.
+    pub fn for_transfer(&self, conversation_id: &str, transfer_id: &str) -> Option<u64> {
+        let Some(device) = self.offer_devices.get(transfer_id) else { return self.live_for(conversation_id) };
+        self.open_for(conversation_id).into_iter().find(|id| self.map[id].channel.remote_identity() == Some(device))
+    }
+
+    /// Every open session with the person: the one carrying the conversation and those standing by with their other
+    /// devices (ADR 0016).
+    pub fn open_for(&self, conversation_id: &str) -> Vec<u64> {
+        self.map
+            .iter()
+            .filter(|(_, s)| {
+                s.conversation.as_deref() == Some(conversation_id)
+                    && !s.meta.superseded
+                    && s.channel.is_established()
+                    && !s.channel.is_closed()
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     pub fn adopted_conversations(&self) -> Vec<String> {
@@ -112,9 +136,9 @@ pub fn is_request_answer(entry: &OutboxEntry) -> bool {
 /// queued now waits behind at most one 4 KiB part there (`lanes.rs`; a second, with its framing, does not fit) and
 /// what the link's pace lets the stack hold (`radio_pace.rs`), a tenth of a second or so at 90 KB/s.
 const BLUETOOTH_WRITE_SIZE: usize = 2 * 1024;
-/// One write on a LAN or direct Wi-Fi link until its rate is measured; four of them are its in-flight budget, which
-/// then holds a tenth of a second of the link's writes, 256 KiB to 1 MiB (`write_rate.rs`).
-const FAST_WRITE_SIZE: usize = 256 * 1024;
+/// One write on a LAN or direct Wi-Fi link until its rate is measured; four of them are its in-flight budget (256 KiB),
+/// which then holds a tenth of a second of the link's writes, 256 KiB to 1 MiB (`write_rate.rs`).
+const FAST_WRITE_SIZE: usize = 64 * 1024;
 
 impl State {
     /// A session id handed out before its channel existed (the key policy names its session).
@@ -228,6 +252,7 @@ impl State {
         if self.pulls.current.is_some() {
             self.reconsider_pulls();
         }
+        self.own_lanes_pass();
     }
 
     pub(super) fn service(&mut self, id: u64) {
@@ -239,8 +264,9 @@ impl State {
         if let Some(s) = self.sessions.map.get_mut(&id) {
             let (keepalive, watch) = transfer_liveness(s.senders.values().map(|o| &o.sender), s.receivers.values());
             let (blocks, owed) = self.block_liveness(id);
+            let pulled = self.pull_awaits(id);
             let s = self.sessions.map.get_mut(&id).expect("looked up");
-            s.channel.set_liveness(keepalive || blocks, watch || owed, now);
+            s.channel.set_liveness(keepalive || blocks, watch || owed || pulled, now);
             s.channel.handle_timeout(now);
         }
         while let Some(s) = self.sessions.map.get_mut(&id) {
@@ -260,7 +286,13 @@ impl State {
                     let head = self.head_of(id);
                     self.part_on(head, id, &frame);
                 }
-                Event::Frame(frame) => self.frame(self.head_of(id), frame),
+                Event::Frame(frame) => {
+                    // On a lane, a copy's frames (asked, answered or served there) are the lane's (own_lanes.rs).
+                    let head = self.head_of(id);
+                    if head == id || !self.copy_lane_frame(head, id, &frame) {
+                        self.frame(head, frame);
+                    }
+                }
                 Event::Code(result) => self.code_finished(id, result),
                 Event::Closed(error) => {
                     // What it committed and queued (its CLOSE among them) leaves before the session is let go.
@@ -301,7 +333,7 @@ impl State {
             && !self.devices.exchanges.contains_key(&id)
     }
 
-    /// Ends the store batch; each file it published is acknowledged now, on its friend's live session.
+    /// Ends the store batch; each file it published is acknowledged now, to the device that offered it.
     pub(super) fn end_store_batch(&mut self) {
         let published = match self.store.end_batch() {
             Ok(published) => published,
@@ -310,9 +342,10 @@ impl State {
         for file in published {
             match file.result {
                 Ok(_) => {
-                    let (Some(id), Some(wire)) =
-                        (self.sessions.live_for(&file.conversation_id), unhex(&file.transfer_id))
-                    else {
+                    let (Some(id), Some(wire)) = (
+                        self.sessions.for_transfer(&file.conversation_id, &file.transfer_id),
+                        unhex(&file.transfer_id),
+                    ) else {
                         continue;
                     };
                     self.send_ack(id, &wire);
@@ -441,6 +474,15 @@ impl State {
 }
 
 /// An answer entry's frame name ("accept", "decline", "cancel", "offer_reply").
+/// The transfer an answer is about (OFFER_REPLY or a transfer's CANCEL); none for answers about the friendship.
+pub fn answer_transfer(entry: &OutboxEntry) -> Option<String> {
+    if entry.kind != OutboxKind::Answer {
+        return None;
+    }
+    let payload: serde_json::Value = serde_json::from_slice(entry.payload.as_deref()?).ok()?;
+    payload["transfer_id"].as_str().map(str::to_owned)
+}
+
 pub fn answer_kind(entry: &OutboxEntry) -> String {
     let payload: serde_json::Value =
         entry.payload.as_deref().and_then(|p| serde_json::from_slice(p).ok()).unwrap_or_default();

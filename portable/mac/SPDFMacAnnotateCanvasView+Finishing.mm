@@ -41,7 +41,7 @@ static NSCursor* SPDFAnnotateResizeCursor(NSInteger handle) {
     self.gesture = SPDFAnnotateGestureNone;
     [self.points removeAllObjects];
     if (points.count < 3) return;
-    NSDictionary* options = [SPDFAnnotateSettings.shared optionsForTool:@"shape"];
+    NSDictionary* options = [self shapeOptions];
     NSMutableDictionary* outline = [@{@"style": @"solid", @"width": @3} mutableCopy];
     if ([options[@"outline"] isKindOfClass:NSDictionary.class]) [outline addEntriesFromDictionary:options[@"outline"]];
     outline[@"color"] = [self colorFor:NO];
@@ -151,7 +151,7 @@ static NSCursor* SPDFAnnotateResizeCursor(NSInteger handle) {
         [session canvasForPage:page document:[self.controller.host fillDocument] create:YES];
     if (![self docForPage:page]) return NO;
     NSString* kind = [self objectAt:point page:page][@"kind"];
-    return [@[@"shape", @"text", @"picture", @"pen", @"arrow"] containsObject:kind ?: @""];
+    return [@[@"shape", @"text", @"picture", @"pen", @"arrow"] containsObject:kind ?: @""];  // "arrow": both kinds
 }
 
 - (void)updateTrackingAreas {

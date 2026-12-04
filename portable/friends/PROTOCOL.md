@@ -1266,8 +1266,19 @@ work as to a friend. A message's `status` is `queued` "Waiting for your other co
 then `delivered` "On all your computers"; a file is `queued` ("Shows on your other computers when they connect") until
 every other computer lists it, then `delivered` ("Ready to download on your other computers", with Open and Show),
 `sending` ("Copying to your other computers · 40%") while one of them downloads it, and `delivered` ("On all your
-computers") once every one has it. On the other computers a file in You is listed like any file another computer holds
-(§ Files another computer holds) and copies only after Download here ([ADR 0023](docs/adr/0023-download-here.md)).
+computers") once every one has it. A file still here but changed since it was sent (edited where it was sent from, or
+the copy here edited) is here, with Open and Show, and `delivered` "Changed since you sent it": an edited file is
+present whatever its size, and only the copy as sent, which the other computers' Download here needs, is gone. A file
+whose copy as sent none of them holds anymore, here included (where it was sent from it moved off the disk, was
+deleted along with its snapshot or changed on another computer, or the computer that had it left the profile), is
+`missing` "None of your computers has the copy you sent", with no action: nothing can bring it back. A computer holds what it wrote itself, so a message
+or file that came from there never waits for it. Every one of these words, the header's subtitle and the row's
+`drop_label` and offline `label` included, names the other computer when there is one ("Here and on Raph’s POCO F7",
+"Waiting for …", "Send to …", "… isn’t connected right now", "Shows on … when it connects", "Ready to download on …",
+"Copying to … · 40%", "Not here · … doesn’t have the copy you sent", and the note "What you send here reaches … when … is open on it."); once
+one of them is a phone or tablet they say "computers and phones", and on a phone "devices" ("On all your devices").
+On the other computers a file in You is listed like any file another computer holds (§ Files another computer holds)
+and copies only after Download here ([ADR 0023](docs/adr/0023-download-here.md)).
 
 **Files another computer holds.** A file one of the person's other computers received or sent (in You or to a friend)
 is in the history here at once, and waits on the computer that has it, whatever its size: nothing copies here by itself
@@ -1300,8 +1311,19 @@ A received file the person moved or deleted can come back ([ADR 0016](docs/adr/0
 `fixtures/snapshots/devices-conversation-mei-again.json`). Every string is display-ready, from the catalog
 (`service/presentation/SZFriendsCatalogDevices.m`).
 
+**Moved in Finder.** A received file the person moves on the same disk, or whose folder they move, is followed: the
+helper keeps a bookmark of each received file (`received-bookmarks.plist` in the state directory, never synced), and
+when the file is no longer where it was saved its row takes the path the bookmark finds. The item, Open, Show, the
+`received` view and the person's other computers then use that path ("Saved to Archive"). The person's own files are
+followed the same way: a copy of a You file from another of their computers, and the file one was sent from, so a
+moved one stays here ("Here and on …") rather than turning into Download here. A file in the Trash, deleted
+or on another disk is not followed and is moved or deleted below. A host shows a received file's card as one control:
+a click on it opens the file, as its Open does, or, for a file the host does not read, opens it in the system's app
+for it.
+
 **Moved or deleted.** A file this computer received (or copied from another of the person's computers) whose
-published file is no longer where it was saved, at its size, has no `file.path`, no Open or Show, and is shown by
+published file is no longer where it was saved (an edited file still there is here, whatever its size) has no
+`file.path`, no Open or Show, and is shown by
 where its bytes still are. The same holds for a file another computer received whose bytes no computer of the profile
 holds anymore. In order:
 
@@ -1587,6 +1609,15 @@ client capability.
   (the sender no longer has it, or it changed), with today's words and Try again.
 - **Getting a file again and copies from the person's own computers** (§ Getting a file again, § Devices) resume from
   the blocks they already have in the same way: "Copying from Mei Lin · 90%" carries on at 90 %.
+- **Lanes for pulls** ([ADR 0025](docs/adr/0025-lanes-for-pulls.md); helpers only, nothing for views). When Download
+  here or Get again moves under 4 MB/s, the pulling helper dials a lane on another route beside the session: Bluetooth
+  to another of the person's devices, or a friend's lane by ADR 0018 § 6's rules (never the relay beside a direct
+  route, one lane on Bluetooth or the relay, direct Wi-Fi only under ADR 0022). With an own device either side dials,
+  Bluetooth only; the group is the sync session's (same Lane token, the lane authenticates as that device), lanes
+  crossing on a one-lane route are both admitted, and the group ends with the sync session. Each lane is a holder of
+  its own in the pull. WANT BLOCKS asked on a lane is served on it, and its BLOCKS FOLLOW or NONE, HASHES, PARTs and
+  HAVEs stay on that lane; every other frame is handled as on the session. The side that dialled closes the lane after
+  30 s unused. Progress by route shows the lane's route as any other (`routes`, `segments`).
 - **Wi-Fi Direct boost** ([ADR 0019](docs/adr/0019-wifi-direct-boost.md), under the rule of
   [ADR 0022](docs/adr/0022-direct-wifi-only-off-wifi.md)). When the two devices met only over Bluetooth, are not on the
   same network, each is on no Wi-Fi network or is a phone on mobile data, and the file would take at least 20 s longer
@@ -2854,6 +2885,7 @@ follows. Every path in the code that exists only for a protocol 1 peer carries t
 | Piece HAVEs on Bluetooth copies (ADR 0018 § 3) | The Rust helper names no pieces for a copy or a pull (the Mac's helper always did) | Every helper names the pieces each PART completes, on Bluetooth, to a peer that sets bit 3 | Sends piece HAVEs to it (a protocol 1 peer sets bit 3 and reads Pieces); serving a copy to a protocol 1 Rust helper over Bluetooth, hears none within 1 s and leaves that link unpaced, as before the pace |
 | Bluetooth dial between a Mac and an Android phone | The Mac dials at once; the phone dials with 27-byte packets | The phone asks for full-size packets and the 2M PHY before the channel opens; the Mac waits 8 s for a phone whose last session here set bit 8 | A Mac dials a protocol 1 phone at once (its own dial is faster than that phone's); a protocol 2 phone and a protocol 1 Mac may both dial, and the race keeps one session |
 | Copies between one person's computers (ADR 0023) | A computer pulls files up to 25 MB, and You files of any size, by itself | Nothing copies until the person presses Download here on that computer | Serves every pull the protocol 1 computer makes, as before; pulls nothing from it until Download here. No bit: a copy is always the receiver's request |
+| Lanes for pulls (ADR 0025) | No lane with an own device; Get again only on the session (so too the protocol 2 releases up to 26.11.29-1) | The puller dials a lane when the pull is slow; WANT BLOCKS on a lane is served there | Its CLOSE `lane refused` leaves an own-device copy on the sync session; it serves an AGAIN WANT BLOCKS on a lane as the session's, which the pull counts as the session's; no stop HAVE goes to a lane that never came up |
 
 ## Changing this protocol
 

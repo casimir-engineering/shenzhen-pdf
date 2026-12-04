@@ -35,6 +35,7 @@ mod own;
 mod people;
 pub mod policy;
 mod relayed;
+mod repeated;
 pub use relayed::RELAY_PROBE_SECONDS;
 mod removed;
 mod trace;
@@ -54,6 +55,7 @@ use szfriends_core::wire::Fields;
 pub use by_id::AnswerAttestation;
 pub(crate) use facts::view_route;
 pub use links::{LinkMeta, Purpose};
+pub(crate) use trace::short;
 
 use super::{Input, State};
 use crate::nearby::{Adapter, Event};
@@ -98,6 +100,9 @@ pub struct Nearby {
     pub failures: HashMap<String, u32>,
     /// Sessions in a row a friend closed as superseded while keeping one with another of our devices (dial.rs).
     pub kept_elsewhere: HashMap<String, u32>,
+    /// By device key: their dials that lost to, or doubled, a live session with them, and when the last came
+    /// (monotonic seconds; repeated.rs).
+    pub repeated_dials: HashMap<[u8; 32], (u32, f64)>,
     /// What the log said lately and the transfers it follows (trace.rs).
     pub trace: trace::Trace,
     pub by_id_senders: HashMap<[u8; 32], f64>,
@@ -147,6 +152,7 @@ impl Nearby {
             retry_after: HashMap::new(),
             failures: HashMap::new(),
             kept_elsewhere: HashMap::new(),
+            repeated_dials: HashMap::new(),
             trace: trace::Trace::default(),
             by_id_senders: HashMap::new(),
             callback_broadcasts: HashMap::new(),

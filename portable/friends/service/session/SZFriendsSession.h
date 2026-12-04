@@ -182,6 +182,7 @@ typedef NS_ENUM(uint8_t, SZFriendsCloseReason) {
     SZFriendsCloseReasonShuttingDown = 4,  // helper exit, handover or Friends turned off
     SZFriendsCloseReasonCodeMismatch = 5,  // comparison-code commitment failed
     SZFriendsCloseReasonLaneRefused = 6,   // a lane the responder would not admit (ADR 0018 § 6)
+    SZFriendsCloseReasonRepeatedDial = 7,  // a device dialing again and again beside a live session with it (ADR 0001)
 };
 
 #pragma mark - Frames (pure codec)
@@ -279,6 +280,9 @@ typedef BOOL (^SZFriendsRemoteKeyPolicy)(NSData *_Nullable remoteIdentityKey, SZ
 // close without revealing ourselves. With browseOnly and no handler, the channel closes after message 2.
 @property(nonatomic, copy, nullable) BOOL (^onPublicProfile)(NSDictionary<NSNumber *, NSData *> *profile);
 @property(nonatomic, copy, nullable) void (^onFrame)(SZFriendsFrame *frame);
+// Each delivery of bytes from the peer, before the frames in it are read: the peer is moving even while a slow route's
+// frame is still arriving.
+@property(nonatomic, copy, nullable) void (^onBytes)(void);
 // Every frame -sendFrame: queued, as it is queued: the helper counts the file bytes PARTs and CHUNKs carry by route
 // (PROTOCOL.md § Fast transfers, Progress by route).
 @property(nonatomic, copy, nullable) void (^onFrameQueued)(SZFriendsFrame *frame);

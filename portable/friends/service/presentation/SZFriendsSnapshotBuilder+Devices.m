@@ -74,7 +74,9 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
 
 // How another computer is connected now, as a friend's route shows it; nothing for this computer or one that is not.
 - (NSDictionary<NSString *, id> *)routeForDevice:(SZFriendsDeviceFacts *)device {
-    NSDictionary *live = device.thisComputer || !device.connected ? nil : [self routeForLiveMethod:device.routeMethod];
+    NSDictionary *live = device.thisComputer || !device.connected
+                             ? nil
+                             : [self routeForLiveMethod:device.routeMethod found:device.foundMethods];
     return live ?: [self routeForKind:SZFriendsRouteKindNone method:SZFriendsRouteMethodNone];
 }
 
@@ -101,7 +103,7 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
     if (route == nil) {
         BOOL others = NO;
         for (SZFriendsDeviceFacts *device in self.devices.computers) others = others || !device.thisComputer;
-        NSString *label = [s text:others ? @"you.route.none_connected" : @"you.route.alone"];
+        NSString *label = [self youOthersText:others ? @"you.route.none_connected" : @"you.route.alone" values:@{}];
         *spoken = [s spokenFragment:label];
         return @{@"kind" : @"offline", @"method" : [NSNull null], @"label" : label};
     }
@@ -296,7 +298,7 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
         @"id_confirmed" : @NO,
         @"id_confirmed_label" : [NSNull null],
         @"style" : @"normal",
-        @"drop_label" : drops && !facts.removed ? [s text:@"you.drop_label"] : [NSNull null],
+        @"drop_label" : drops && !facts.removed ? [self youOthersText:@"you.drop_label" values:@{}] : [NSNull null],
         @"drop_refusal" : facts.removed ? [self dropRefusalOnRemovedComputer] : [NSNull null],
         @"accessibility_label" : spoken,
         @"actions" : @[]
@@ -369,11 +371,11 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
     if ([self isYou:person]) {
         result[@"header"] = @{
             @"title" : [s text:@"you.title"],
-            @"subtitle" : [s text:@"you.header.subtitle"],
+            @"subtitle" : [self youOthersText:@"you.header.subtitle" values:@{}],
             @"route" : [self routeForKind:SZFriendsRouteKindNone method:SZFriendsRouteMethodNone],
             @"avatar" : [self ownAvatarForYou:person],
             @"details_available" : @NO,
-            @"accessibility_label" : [s text:@"you.header.accessibility"]
+            @"accessibility_label" : [self youOthersText:@"you.header.accessibility" values:@{}]
         };
         result[@"request"] = [NSNull null];
         composer[@"placeholder"] = [s text:@"you.composer.placeholder"];
@@ -387,8 +389,8 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
                         ([item[@"state"] isEqual:@"queued"] || [item[@"state"] isEqual:@"sending"]);
             waiting = waiting || message || file;
         }
-        composer[@"note"] = waiting ? [s text:@"you.composer.note.waiting"
-                                         values:@{@"apps" : [s text:@"apps.with_friends"]}]
+        composer[@"note"] = waiting ? [self youOthersText:@"you.composer.note.waiting"
+                                                   values:@{@"apps" : [s text:@"apps.with_friends"]}]
                                     : [NSNull null];
     }
     if (facts.removed) {
@@ -408,7 +410,8 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
     }
     BOOL everywhere = [self.devices.youItemsEverywhere containsObject:item.itemID];
     NSString *state = everywhere ? @"delivered" : @"queued";
-    return @{@"state" : state, @"label" : [self.strings text:[@"you.status." stringByAppendingString:state]]};
+    NSString *label = [self youOthersText:[@"you.status." stringByAppendingString:state] values:@{}];
+    return @{@"state" : state, @"label" : label};
 }
 
 #pragma mark - Files
@@ -423,6 +426,34 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
     };
 }
 
+// You's words about the person's other computers: `key` with ".one" and the name of the only other one in `device`,
+// else ".phones" once one of them is a phone or tablet, or `key` (the Rust core says ".phone" on a phone).
+- (NSString *)youOthersKey:(NSString *)key device:(NSString *_Nullable *_Nullable)device {
+    NSArray<SZFriendsDeviceFacts *> *computers = self.devices.computers;
+    SZFriendsDeviceFacts *only = nil;
+    NSUInteger others = 0;
+    BOOL phones = NO;
+    for (SZFriendsDeviceFacts *computer in computers) {
+        phones = phones || [self.strings isPhoneSystem:computer.system];
+        if (computer.thisComputer) continue;
+        others++;
+        only = computer;
+    }
+    if (others == 1) {
+        if (device) *device = only.name ?: @"";
+        return [key stringByAppendingString:@".one"];
+    }
+    return phones ? [key stringByAppendingString:@".phones"] : key;
+}
+
+- (NSString *)youOthersText:(NSString *)key values:(NSDictionary<NSString *, NSString *> *)values {
+    NSString *device = nil;
+    NSString *picked = [self youOthersKey:key device:&device];
+    NSMutableDictionary *all = [values mutableCopy];
+    all[@"device"] = device ?: @"";
+    return [self.strings text:picked values:all];
+}
+
 - (NSDictionary<NSString *, id> *)transferWithDevices:(NSDictionary<NSString *, id> *)transfer
                                                  item:(SZFriendsItemFacts *)item
                                                person:(SZFriendsPersonFacts *)person {
@@ -435,13 +466,20 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
     if (file == nil && !you) return transfer;
     NSDictionary *fileInfo = transfer[@"file"];
     NSMutableDictionary<NSString *, NSString *> *values = [@{
-        @"sender" : item.outgoing ? @"" : [self titleForPerson:person],
+        // "{sender} sent" says "You sent" for the person's own file (one of theirs copying from another computer).
+        @"sender" : item.outgoing ? [s text:@"you.title"] : [self titleForPerson:person],
         @"file" : fileInfo[@"name"] ?: @"",
         @"kind" : fileInfo[@"kind_label"] ?: @"",
         @"size" : fileInfo[@"size_label"] ?: @"",
         @"device" : file.deviceName ?: @"",
         @"apps" : [s text:@"apps.with_friends"]
     } mutableCopy];
+    // For a You file here, the other computer its words name, when there is one.
+    if (file == nil) {
+        NSString *other = nil;
+        [self youOthersKey:@"you.transfer.status.delivered" device:&other];
+        values[@"device"] = other ?: @"";
+    }
     NSMutableDictionary *result = [transfer mutableCopy];
     NSString *state, *status;
     NSString *spokenKey = item.outgoing ? @"devices.spoken.transfer.out" : @"devices.spoken.transfer.in";
@@ -452,7 +490,12 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
     double fraction = file ? file.fraction : [facts.youCopying[transferID] doubleValue];
     long percent = MIN(100L, MAX(0L, (long)floor(fraction * 100.0)));
     values[@"percent"] = [NSString stringWithFormat:@"%ld", percent];
-    if (file != nil && !file.fetching) {
+    if (you && item.changedSinceSent && !(file != nil && file.fetching)) {
+        // Here, changed since it was sent: it opens here, and the line says what changed rather than where else it is.
+        state = @"delivered";
+        status = [s text:@"you.transfer.status.changed"];
+        actions = transfer[@"actions"] ?: @[];
+    } else if (file != nil && !file.fetching) {
         state = @"on_device";
         status = [s text:@"transfer.status.on_device" values:values];
         actions = @[ [self action:@"fetch_from_device" label:[s text:@"transfer.action.fetch"] style:@"primary"] ];
@@ -477,19 +520,21 @@ static const NSUInteger SZFriendsDeviceNameMaxBytes = 64;
         return transfer; // a You file that will not go keeps its own words
     } else if (facts.youCopying[transferID] != nil) {
         state = @"sending";
-        status = [s text:@"you.transfer.status.sending" values:values];
+        status = [s text:[self youOthersKey:@"you.transfer.status.sending" device:NULL] values:values];
         progress = [self progressWithFraction:fraction];
-        spokenKey = @"you.transfer.spoken.sending";
+        spokenKey = [self youOthersKey:@"you.transfer.spoken.sending" device:NULL];
     } else if ([facts.youItemsEverywhere containsObject:item.itemID] ||
                [facts.youItemsListed containsObject:item.itemID]) {
         BOOL held = [facts.youItemsEverywhere containsObject:item.itemID]; // else listed there, with Download here
         state = @"delivered";
-        status = [s text:held ? @"you.transfer.status.delivered" : @"you.transfer.status.listed"];
+        status = [s text:[self youOthersKey:held ? @"you.transfer.status.delivered" : @"you.transfer.status.listed"
+                                     device:NULL]
+                  values:values];
         // Nothing left to stop: Open and Show where the copy is here, else nothing.
         actions = item.localPath.length ? transfer[@"actions"] : @[];
     } else {
         state = @"queued";
-        status = [s text:@"you.transfer.status.queued"];
+        status = [s text:[self youOthersKey:@"you.transfer.status.queued" device:NULL] values:values];
         spokenKey = @"you.transfer.spoken.queued";
     }
     // Said inside a sentence, except where the template makes it a sentence of its own; the template ends it.

@@ -138,6 +138,20 @@ fn the_catalog_is_the_helpers() {
         "devices.rename.placeholder.phone",
         "error.internal.identity_not_removed.phone",
         "transfer.boost.device.phone",
+        "you.header.subtitle.phone",
+        "you.header.accessibility.phone",
+        "you.drop_label.phone",
+        "you.composer.note.waiting.phone",
+        "you.status.queued.phone",
+        "you.status.delivered.phone",
+        "you.transfer.status.queued.phone",
+        "you.transfer.status.sending.phone",
+        "you.transfer.status.listed.phone",
+        "you.transfer.status.delivered.phone",
+        "you.transfer.status.gone.phone",
+        "you.route.alone.phone",
+        "you.route.none_connected.phone",
+        "you.transfer.spoken.sending.phone",
         "transfer.boost.ask.join",
         "transfer.boost.ask.mobile",
         "transfer.boost.direct.mobile",
@@ -238,9 +252,9 @@ fn sizes_durations_and_estimates() {
     assert_eq!(s.transfer_estimate(1, 1.0, RouteMethod::PeerToPeerWifi), None);
     assert_eq!(
         s.transfer_estimate(42_318_806, 117_000.0, RouteMethod::Bluetooth).unwrap(),
-        "Over Bluetooth LE, about 6 min"
+        "Over Bluetooth, about 6 min"
     );
-    assert_eq!(s.transfer_estimate(42_318_806, 0.0, RouteMethod::Bluetooth).unwrap(), "Over Bluetooth LE");
+    assert_eq!(s.transfer_estimate(42_318_806, 0.0, RouteMethod::Bluetooth).unwrap(), "Over Bluetooth");
     assert_eq!(
         s.transfer_estimate(18_000_000, 100_000.0, RouteMethod::Relay).unwrap(),
         "Through the Friends relay, about 3 min"
@@ -258,7 +272,7 @@ fn small_words() {
     let routes = [
         (RouteKind::Local, RouteMethod::Lan, "Nearby, on your network"),
         (RouteKind::Local, RouteMethod::PeerToPeerWifi, "Nearby, over direct Wi-Fi"),
-        (RouteKind::Local, RouteMethod::Bluetooth, "Nearby, over Bluetooth LE"),
+        (RouteKind::Local, RouteMethod::Bluetooth, "Nearby, over Bluetooth"),
         (RouteKind::Local, RouteMethod::None, "Nearby"),
         (RouteKind::Online, RouteMethod::Internet, "Online, direct"),
         (RouteKind::Online, RouteMethod::None, "Online"),

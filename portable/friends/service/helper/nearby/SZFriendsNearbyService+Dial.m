@@ -161,6 +161,16 @@ BOOL SZFriendsNearbyDialIsPointless(SZFriendsRouteMethod live, SZFriendsRouteMet
     }
     NSString *who = [@"friend " stringByAppendingString:SZFriendsTraceShort(conversationID)];
     SZFriendsRouteMethod current = live != nil ? live.raceRoute : SZFriendsRouteMethodNone;
+    // This candidate is their first device. A session with another of theirs carrying the conversation says nothing
+    // about this one's routes: a dial "faster" than it only stands by beside it (ADR 0016), and was dialed again at
+    // every sighting. Like their other devices (+FriendDevices), this one is dialed while none of theirs carries one.
+    NSData *liveDevice = live.channel.remoteIdentityKey;
+    if (liveDevice != nil && person.identityKey != nil && ![liveDevice isEqualToData:person.identityKey]) {
+        NSString *note = [NSString stringWithFormat:@"not dialed: session #%llu with another of their devices",
+                                                    (unsigned long long)live.traceID];
+        [self traceRoutesOf:who key:conversationID candidate:candidate live:current notes:@[ note ]];
+        return;
+    }
     if (person.staticKey == nil || person.identityKey == nil) {
         NSArray<NSString *> *notes = @[ @"no keys to dial with yet" ];
         [self traceRoutesOf:who key:conversationID candidate:candidate live:current notes:notes];
@@ -330,9 +340,11 @@ BOOL SZFriendsNearbyDialIsPointless(SZFriendsRouteMethod live, SZFriendsRouteMet
 #pragma mark - Dialing
 
 - (BOOL)dial:(SZFriendsDialPlan *)plan {
-    // A test build that measures the Internet's direct route to our own devices dials them on nothing nearby
-    // (FRIENDS_TEST_BUILD_FLAGS in friends.mk).
-    if (SZFRIENDS_TEST_INTERNET_ONLY && plan.purpose == SZFriendsLinkPurposeOwnDevice) return NO;
+    // A test build that measures the Internet's direct route to our own devices and friends dials them, and lanes
+    // beside them, on nothing nearby (FRIENDS_TEST_BUILD_FLAGS in friends.mk).
+    if (SZFRIENDS_TEST_INTERNET_ONLY &&
+        (plan.purpose == SZFriendsLinkPurposeOwnDevice || plan.purpose == SZFriendsLinkPurposeFriend))
+        return NO;
     // A test build that measures Bluetooth between our own devices dials them on nothing else.
     if (SZFRIENDS_TEST_BLUETOOTH_ONLY && plan.purpose == SZFriendsLinkPurposeOwnDevice &&
         plan.sighting.method != SZFriendsDiscoveryMethodBluetooth)
@@ -364,18 +376,23 @@ BOOL SZFriendsNearbyDialIsPointless(SZFriendsRouteMethod live, SZFriendsRouteMet
         } else if (plan.purpose == SZFriendsLinkPurposeOwnDevice && plan.ownDeviceHex != nil) {
             live = [strongSelf liveSyncLinkForDeviceHex:plan.ownDeviceHex]; // the session carrying our sync with it
         }
-        // A lane goes beside the live session, never instead of it: the race does not apply.
+        // A lane goes beside the live session, never instead of it: the race does not apply. Nor does a session
+        // with another of their devices: a dial here would only stand by beside it (+reachPerson).
+        NSData *device = plan.options.expectedIdentityKey, *liveDevice = live.channel.remoteIdentityKey;
+        BOOL elsewhere = plan.purpose == SZFriendsLinkPurposeFriend && device != nil && liveDevice != nil &&
+                         ![device isEqualToData:liveDevice];
         BOOL pointless = plan.laneHead == nil && live != nil &&
-                         SZFriendsNearbyDialIsPointless(live.raceRoute, plan.dialRoute);
+                         (elsewhere || SZFriendsNearbyDialIsPointless(live.raceRoute, plan.dialRoute));
         if (strongSelf.shutDown || pointless || (plan.laneHead != nil && plan.laneHead.closed)) {
             if (pointless) {
+                NSString *why = elsewhere ? @"not dialled: session #%llu with another of their devices (%@)"
+                                          : @"not dialled: session #%llu on %@ is as good";
                 [strongSelf traceDial:plan
-                                 what:[NSString stringWithFormat:@"not dialled: session #%llu on %@ is as good",
-                                                                 (unsigned long long)live.traceID,
+                                 what:[NSString stringWithFormat:why, (unsigned long long)live.traceID,
                                                                  SZFriendsTraceRouteName(live.raceRoute)]];
             }
             [strongSelf.dialing removeObject:key];
-            if (plan.laneHead != nil) [plan.laneHead.blocks laneDown:plan.laneSerial];
+            if (plan.laneHead != nil) [strongSelf laneOfHead:plan.laneHead down:plan.laneSerial];
             return;
         }
         // Why we dial: a lane, a faster route than the live session, or no session (they may not see us).
@@ -414,8 +431,10 @@ BOOL SZFriendsNearbyDialIsPointless(SZFriendsRouteMethod live, SZFriendsRouteMet
         [self.dialing removeObject:key];
         [stream close];
         if (plan.laneHead != nil) {
-            [plan.laneHead.blocks laneDown:plan.laneSerial]; // the scheduler asks again later if it still wants one
-            [self boostLaneDialFailedOnLink:plan.laneHead route:plan.dialRoute]; // the network's chances (§ 1)
+            [self laneOfHead:plan.laneHead down:plan.laneSerial]; // the scheduler asks again later if it still wants one
+            if (plan.laneHead.ownLanes == nil) {
+                [self boostLaneDialFailedOnLink:plan.laneHead route:plan.dialRoute]; // the network's chances (§ 1)
+            }
             return;
         }
         // Unreachable endpoints are normal (a device that just left); only a person's own attempts back off.
