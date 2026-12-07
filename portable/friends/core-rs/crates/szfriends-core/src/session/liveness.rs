@@ -1,6 +1,7 @@
 //! Liveness while a transfer runs (ADR 0018 § 7). A route that goes out of range stays open to TCP and L2CAP for
 //! minutes, so the session notices instead: its driver says when a transfer needs it ([`SecureChannel::set_liveness`]),
-//! the channel sends PING after a second without sending anything, so the peer always hears something, and closes
+//! the channel sends PING after a second without sending anything (four once nothing moves and nothing is owed: an
+//! offer waiting for its answer), so the peer always hears something, and closes
 //! after the silence limit without hearing a byte. Every minor knows PING and ignores it, so released peers simply
 //! receive it; against them the driver watches only while their own traffic is due (PROGRESS for bytes sent, CHUNKs
 //! for an incomplete file), which they send anyway.
@@ -20,8 +21,15 @@ pub(super) struct Liveness {
     watch: bool,
     sent_at: Duration,
     heard_at: Duration,
+    /// When something else of this peer last delivered (another path of the session's connection, another session or
+    /// lane of theirs): the silence limit counts from the later of this and `heard_at`.
+    elsewhere_at: Duration,
+    /// When a frame other than PING last went either way: until `keepalive_idle` after it, PINGs stay a second apart.
+    pub(super) active_at: Duration,
     /// When the timers last ran: a longer gap is this side's own stall (a busy loop, sleep), not the peer's silence.
     checked_at: Option<Duration>,
+    /// The newest STATUS a PING brought (ADR 0027 § 1), until the driver takes it.
+    pub(super) peer_status: Option<Vec<u8>>,
 }
 
 impl SecureChannel {
@@ -42,16 +50,56 @@ impl SecureChannel {
         live.watch = watch;
     }
 
+    /// Sends a PING carrying `status` (ADR 0027 § 1: STATUS, field 57). A released peer reads a plain PING. `false`
+    /// when the session is not live or the field is over its limit.
+    pub fn send_status(&mut self, status: Vec<u8>, now: Duration) -> bool {
+        if self.state != State::Established {
+            return false;
+        }
+        let frame = Frame::new(FrameType::Ping).with(szfriends_wire::tag::STATUS, status);
+        let Ok(plaintext) = frame.encode() else { return false };
+        self.control_queue.push_back(plaintext);
+        self.liveness.sent_at = now;
+        self.pump_writes(now);
+        true
+    }
+
+    /// The newest STATUS the peer sent since the last call, as its field's bytes.
+    pub fn take_peer_status(&mut self) -> Option<Vec<u8>> {
+        self.liveness.peer_status.take()
+    }
+
     /// Whether the session is watching for silence (tests and logs).
     pub fn watching_liveness(&self) -> bool {
         self.liveness.watch
     }
 
+    /// Something else of this peer delivered at `at`: another path of the session's connection, or another session or
+    /// lane of theirs. While anything of theirs still delivers, the silence limit does not end the session; it ends
+    /// only once everything went quiet (owner's design, 2026-12-07).
+    pub fn heard_elsewhere(&mut self, at: Duration) {
+        self.liveness.elsewhere_at = self.liveness.elsewhere_at.max(at);
+    }
+
+    /// When the peer last sent this session anything.
+    pub fn last_heard(&self) -> Duration {
+        self.liveness.heard_at
+    }
+
+    /// How long the peer has said nothing while the session watches for silence; `None` while it does not watch.
+    /// A route that went this quiet in the middle of a transfer is on its way out: no lane is tied to it, and a new
+    /// session on another route wins the race against it.
+    pub fn silent_for(&self, now: Duration) -> Option<Duration> {
+        (self.state == State::Established && self.liveness.watch).then(|| now.saturating_sub(self.liveness.heard_at))
+    }
+
     fn silence_limit(&self) -> Duration {
-        if self.initiator_route == RouteMethod::Bluetooth {
-            self.config.silence_bluetooth
-        } else {
-            self.config.silence
+        match self.initiator_route {
+            RouteMethod::Bluetooth => self.config.silence_bluetooth,
+            // Both sides of a fast session PING every second while a file moves: three silent seconds on a LAN are a
+            // route gone, not a slow one.
+            RouteMethod::Lan | RouteMethod::PeerToPeerWifi if self.fast_transfers() => self.config.silence_fast,
+            _ => self.config.silence,
         }
     }
 
@@ -69,10 +117,23 @@ impl SecureChannel {
             return None;
         }
         let live = &self.liveness;
-        let ping = live.keepalive.then(|| live.sent_at + self.config.keepalive);
+        let ping = live.keepalive.then(|| live.sent_at + self.ping_every(live.sent_at + self.config.keepalive));
         // While watching, wake at least every keepalive, so a long gap between runs means this side stalled.
-        let silence = live.watch.then(|| (live.heard_at + self.silence_limit()).min(self.timer_floor()));
+        let heard = live.heard_at.max(live.elsewhere_at);
+        let silence = live.watch.then(|| (heard + self.silence_limit()).min(self.timer_floor()));
         ping.into_iter().chain(silence).min()
+    }
+
+    /// How long after the last send the next PING goes, as of `now`: every `keepalive` while anything is watched,
+    /// queued or moved within `keepalive_idle`, else every `keepalive_idle`.
+    fn ping_every(&self, now: Duration) -> Duration {
+        let live = &self.liveness;
+        let quiet = now.saturating_sub(live.active_at) >= self.config.keepalive_idle;
+        if live.watch || !quiet || !self.control_queue.is_empty() || !self.bulk_queue.is_empty() {
+            self.config.keepalive
+        } else {
+            self.config.keepalive_idle
+        }
     }
 
     fn timer_floor(&self) -> Duration {
@@ -85,6 +146,7 @@ impl SecureChannel {
             return;
         }
         let keepalive = self.config.keepalive;
+        let every = self.ping_every(now);
         let limit = self.silence_limit();
         let live = &mut self.liveness;
         if live.watch {
@@ -94,14 +156,14 @@ impl SecureChannel {
                 live.heard_at = live.heard_at.max(now);
             }
             live.checked_at = Some(now);
-            if now.saturating_sub(live.heard_at) >= limit {
+            if now.saturating_sub(live.heard_at.max(live.elsewhere_at)) >= limit {
                 self.terminate(Some(SessionError::Silent), None);
                 return;
             }
         }
         let live = &mut self.liveness;
-        // One PING at a time: when the link takes nothing (a silent route), the next waits for another second.
-        if live.keepalive && now.saturating_sub(live.sent_at) >= keepalive && self.control_queue.is_empty() {
+        // One PING at a time: when the link takes nothing (a silent route), the next waits for another interval.
+        if live.keepalive && now.saturating_sub(live.sent_at) >= every && self.control_queue.is_empty() {
             live.sent_at = now;
             self.enqueue_channel_frame(&Frame::new(FrameType::Ping));
             self.pump_writes(now);

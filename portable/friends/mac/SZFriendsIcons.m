@@ -5,6 +5,8 @@
 
 #import "mac/SZFriendsUI.h"
 
+#import "mac/SZFriendsTransferProgress.h"
+
 // Runs `body` with the current coordinates mapped so a 16 x 16 box (y down, as in the SVG mockups) fills `rect`.
 static void SZFIconBox(NSRect rect, CGFloat units, void (^body)(void)) {
     [NSGraphicsContext saveGraphicsState];
@@ -361,6 +363,136 @@ void SZFriendsDrawRouteIcon(NSString *glyph, NSRect rect, NSColor *color) {
         [color setFill];
         [dots fill];
     });
+}
+
+// The VPN shield at the lower right of the 12-unit route box (y down); `knockout` is the same shield grown by about a
+// unit, the gap the icon leaves around it so the shield reads over the globe's lines. gtk/szfriends_gtk_glyphs.c and
+// Shenzhen 3D's glyphs.tsx use the same two paths.
+static NSBezierPath *SZFShieldPath(BOOL knockout) {
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    if (knockout) {
+        [path moveToPoint:NSMakePoint(9.3, 5.25)];
+        [path lineToPoint:NSMakePoint(12.5, 6.35)];
+        [path lineToPoint:NSMakePoint(12.5, 8.9)];
+        [path curveToPoint:NSMakePoint(9.3, 12.85) controlPoint1:NSMakePoint(12.5, 10.8)
+             controlPoint2:NSMakePoint(11.1, 12.1)];
+        [path curveToPoint:NSMakePoint(6.1, 8.9) controlPoint1:NSMakePoint(7.5, 12.1)
+             controlPoint2:NSMakePoint(6.1, 10.8)];
+        [path lineToPoint:NSMakePoint(6.1, 6.35)];
+    } else {
+        [path moveToPoint:NSMakePoint(9.3, 6.2)];
+        [path lineToPoint:NSMakePoint(11.6, 7)];
+        [path lineToPoint:NSMakePoint(11.6, 8.9)];
+        [path curveToPoint:NSMakePoint(9.3, 11.9) controlPoint1:NSMakePoint(11.6, 10.3)
+             controlPoint2:NSMakePoint(10.6, 11.3)];
+        [path curveToPoint:NSMakePoint(7, 8.9) controlPoint1:NSMakePoint(8, 11.3) controlPoint2:NSMakePoint(7, 10.3)];
+        [path lineToPoint:NSMakePoint(7, 7)];
+    }
+    [path closePath];
+    return path;
+}
+
+void SZFriendsDrawRouteIconVPN(NSString *glyph, NSRect rect, NSColor *color, BOOL shield) {
+    if (!shield) {
+        SZFriendsDrawRouteIcon(glyph, rect, color);
+        return;
+    }
+    NSBezierPath *path = SZFStrokePath(1), *dots = [NSBezierPath bezierPath];
+    CGFloat width = SZFRoutePaths(glyph, path, dots);
+    if (width <= 0) return;
+    path.lineWidth = width;
+    SZFIconBox(rect, 12, ^{
+        [NSGraphicsContext saveGraphicsState];
+        NSBezierPath *clip = [NSBezierPath bezierPathWithRect:NSMakeRect(-2, -2, 16, 16)];
+        [clip appendBezierPath:SZFShieldPath(YES)];
+        clip.windingRule = NSWindingRuleEvenOdd;
+        [clip addClip];
+        [color setStroke];
+        [path stroke];
+        [color setFill];
+        [dots fill];
+        [NSGraphicsContext restoreGraphicsState];
+        [color setFill];
+        [SZFShieldPath(NO) fill];
+    });
+}
+
+static NSArray<NSString *> *SZFRouteMethods(NSDictionary *route, NSString *key) {
+    NSMutableArray<NSString *> *glyphs = [NSMutableArray array];
+    NSString *kind = SZFStr(route, @"kind");
+    if (![kind isEqualToString:@"local"] && ![kind isEqualToString:@"online"]) return glyphs;
+    for (id method in SZFArr(route, key))
+        if ([method isKindOfClass:NSString.class] &&
+            [@[ @"lan", @"p2p_wifi", @"bluetooth", @"internet", @"relay" ] containsObject:method] &&
+            ![glyphs containsObject:method])
+            [glyphs addObject:method];
+    return glyphs;
+}
+
+// The route's `live_routes` (PROTOCOL.md § Shared objects, Route): the method of every entry, or of those `carrying`
+// alone, each once, on a live route; nil when the helper does not send them.
+static NSArray<NSString *> *_Nullable SZFLiveRouteMethods(NSDictionary *route, BOOL carryingOnly) {
+    NSArray *live = SZFArr(route, @"live_routes");
+    if (!live.count) return nil;
+    NSMutableArray<NSString *> *glyphs = [NSMutableArray array];
+    NSString *kind = SZFStr(route, @"kind");
+    if (![kind isEqualToString:@"local"] && ![kind isEqualToString:@"online"]) return glyphs;
+    for (id entry in live) {
+        NSString *method = SZFStr(entry, @"method");
+        if (!method || ![@[ @"lan", @"p2p_wifi", @"bluetooth", @"internet", @"relay" ] containsObject:method] ||
+            [glyphs containsObject:method])
+            continue;
+        if (carryingOnly && ![SZFStr(entry, @"state") isEqualToString:@"carrying"]) continue;
+        [glyphs addObject:method];
+    }
+    return glyphs;
+}
+
+NSArray<NSString *> *SZFriendsCarriedGlyphs(NSDictionary *route) {
+    return SZFLiveRouteMethods(route, NO) ?: SZFRouteMethods(route, @"carried");
+}
+
+NSArray<NSString *> *SZFriendsMovingGlyphs(NSDictionary *route) {
+    return SZFRouteMethods(route, @"moving");
+}
+
+NSColor *SZFriendsRouteIconColor(SZFriendsAppearance *appearance, NSDictionary *route, NSString *glyph) {
+    NSArray<NSString *> *coloured = SZFLiveRouteMethods(route, YES) ?: SZFriendsMovingGlyphs(route);
+    if (glyph != nil && [coloured containsObject:glyph]) return SZFriendsTransferRouteColor(glyph);
+    NSString *kind = SZFStr(route, @"kind");
+    if ([kind isEqualToString:@"local"] || [kind isEqualToString:@"online"]) return appearance.secondaryTextColor;
+    return appearance.offlineRouteColor;
+}
+
+NSString *SZFriendsRouteTip(NSDictionary *route) {
+    NSString *moving = SZFStr(route, @"moving_label");
+    return moving.length && SZFriendsMovingGlyphs(route).count ? moving : SZFStr(route, @"label");
+}
+
+BOOL SZFriendsRouteThroughVPN(NSDictionary *route) {
+    NSDictionary *vpn = SZFDict(route, @"vpn");
+    return SZFBool(vpn, @"ours") || SZFBool(vpn, @"theirs");
+}
+
+NSInteger SZFriendsCarriedShieldIndex(NSArray<NSString *> *carried, NSDictionary *route) {
+    if (!SZFriendsRouteThroughVPN(route)) return NSNotFound;
+    for (NSUInteger i = 0; i < carried.count; i++)
+        if ([carried[i] isEqualToString:@"internet"] || [carried[i] isEqualToString:@"relay"]) return (NSInteger)i;
+    return NSNotFound;
+}
+
+CGFloat SZFriendsCarriedIconsWidth(NSUInteger count, CGFloat side, CGFloat gap) {
+    return count ? count * side + (count - 1) * gap : 0;
+}
+
+CGFloat SZFriendsDrawCarriedIcons(NSDictionary *route, NSPoint origin, CGFloat side, CGFloat gap,
+                                  SZFriendsAppearance *appearance) {
+    NSArray<NSString *> *carried = SZFriendsCarriedGlyphs(route);
+    NSInteger shield = SZFriendsCarriedShieldIndex(carried, route);
+    for (NSUInteger i = 0; i < carried.count; i++)
+        SZFriendsDrawRouteIconVPN(carried[i], NSMakeRect(origin.x + i * (side + gap), origin.y, side, side),
+                                  SZFriendsRouteIconColor(appearance, route, carried[i]), (NSInteger)i == shield);
+    return SZFriendsCarriedIconsWidth(carried.count, side, gap);
 }
 
 void SZFriendsDrawDocumentGlyph(NSRect rect, NSString *kindLabel, NSColor *labelColor) {

@@ -6,7 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Friends protocol 3 online (ADR 0028 § 2): one iroh connection per attempt beside the data channels, direct or
+# through our iroh relay. The helper's `quic` feature turns it on.
+quic = ["dep:szfriends-iroh"]
+
 [dependencies]
+szfriends-iroh = { path = "../szfriends-iroh", optional = true }
 szfriends-wire.workspace = true
 szfriends-crypto.workspace = true
 szfriends-identity.workspace = true

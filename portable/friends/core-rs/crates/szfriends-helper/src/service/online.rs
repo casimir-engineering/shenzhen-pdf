@@ -9,7 +9,8 @@
 //! What starts it: a person's own home checks in with the bundled signed list over `wss://`, as the Mac helper does. A
 //! test home (`$SZFRIENDS_STATE_DIR`) never does: it goes online only when `$SZFRIENDS_TEST_HOST_LIST` and
 //! `$SZFRIENDS_TEST_HOST_KEYS` name a signed list of loopback hosts, as the Mac helper's tests give theirs, with
-//! `$SZFRIENDS_TEST_HOST_CA` naming the CA a `wss://` test host's certificate chains to.
+//! `$SZFRIENDS_TEST_HOST_CA` naming the CA a `wss://` test host's certificate chains to, or, in a `netsim` test build
+//! with `$SZFRIENDS_TEST_REAL_HOST=1`, with the bundled list's real host for a device check over the Internet.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -43,6 +44,9 @@ use crate::state::ENV_STATE_DIR;
 pub const ENV_TEST_HOST_LIST: &str = "SZFRIENDS_TEST_HOST_LIST";
 pub const ENV_TEST_HOST_KEYS: &str = "SZFRIENDS_TEST_HOST_KEYS";
 pub const ENV_TEST_HOST_CA: &str = "SZFRIENDS_TEST_HOST_CA";
+/// `1`: a test home checks in with the bundled list's real Friends host, as a person's own home does, for device checks
+/// over the Internet against a phone. Test builds (`netsim`) only; it registers the test identity with that host.
+pub const ENV_TEST_REAL_HOST: &str = "SZFRIENDS_TEST_REAL_HOST";
 /// Tests: while this file exists in the state directory, no direct candidate is sent or applied.
 pub const BLOCK_DIRECT_FILE: &str = "online-block-direct";
 
@@ -108,7 +112,14 @@ impl OnlineRoutes {
         links: Box<dyn szfriends_online::links::LinkFiles>,
         policy: Arc<Mutex<super::nearby::policy::PolicyView>>,
     ) -> Option<Self> {
+        // A test build that measures Bluetooth alone never checks in, so no Internet or relay route forms.
+        if option_env!("SZFRIENDS_TEST_BLUETOOTH_ONLY").is_some() {
+            log!("online: off in this Bluetooth-only test build");
+            return None;
+        }
         let test_home = std::env::var_os(ENV_STATE_DIR).is_some();
+        let real_host = cfg!(feature = "netsim") && std::env::var_os(ENV_TEST_REAL_HOST).is_some_and(|v| v == "1");
+        let test_host = test_home && !real_host;
         // A computer another of the person's computers removed never checks in again (the host would refuse it).
         let by_host = szfriends_core::store::sync_log::state(store.connection(), REMOVED_BY_HOST);
         if devices::is_revoked_device(store.connection(), &identity.public_key()).unwrap_or(false)
@@ -116,7 +127,7 @@ impl OnlineRoutes {
         {
             return None;
         }
-        let (list, pinned, host_roots) = if test_home {
+        let (list, pinned, host_roots) = if test_host {
             let list = std::fs::read(std::env::var_os(ENV_TEST_HOST_LIST)?).ok()?;
             let (pinned, _) = pinned_keys(&std::fs::read(std::env::var_os(ENV_TEST_HOST_KEYS)?).ok()?)?;
             let Some(list) = HostList::from_signed(&list, &pinned).filter(HostList::is_loopback_only) else {
@@ -148,7 +159,7 @@ impl OnlineRoutes {
                 url: entry.urls[0].clone(),
                 stun: entry.turn_uris.iter().filter(|u| u.starts_with("stun:")).cloned().collect(),
                 roots: host_roots.clone(),
-                loopback: test_home,
+                loopback: test_host,
             });
         // The ID this profile shows is the one asked for first; a collision draws another.
         let shown: Option<String> = store
@@ -162,7 +173,7 @@ impl OnlineRoutes {
             app_version: crate::stamp::own().version,
             list,
             pinned,
-            loopback_only: test_home,
+            loopback_only: test_host,
             direct_blocked: test_home
                 .then(|| -> szfriends_online::driver::DirectBlocked { Arc::new(move || block.exists()) }),
             friends: Box::new(Shared(directory.clone(), policy)),
@@ -178,7 +189,15 @@ impl OnlineRoutes {
             host_roots,
             membership: Some(Arc::new(move || person.lock().unwrap_or_else(|e| e.into_inner()).membership.clone())),
             release_owed: Some(Arc::new(move || owed.lock().unwrap_or_else(|e| e.into_inner()).release_owed)),
+            quic: szfriends_online::QuicSide {
+                enabled: crate::nearby::quic::enabled(test_home),
+                // A test home plays a phone with SZFRIENDS_TEST_QUIC_PHONE=1 (the QUIC client toward a computer).
+                phone: cfg!(any(target_os = "android", target_os = "ios"))
+                    || (test_home && std::env::var_os("SZFRIENDS_TEST_QUIC_PHONE").is_some_and(|v| v == "1")),
+            },
         };
+        // Friends protocol 3's relay, as the signed list names it (none: iroh still takes direct paths).
+        crate::nearby::quic::set_relay(host_list.iroh_relay());
         let (online, events) = Online::start(config);
         std::thread::Builder::new()
             .name("szfriends-online-events".into())
@@ -190,7 +209,7 @@ impl OnlineRoutes {
                 }
             })
             .ok()?;
-        log!("online: checking in with {}", if test_home { "the test host" } else { "the Friends host" });
+        log!("online: checking in with {}", if test_host { "the test host" } else { "the Friends host" });
         Some(Self { online, directory, available: false, link_origin, guest, list: host_list })
     }
 
@@ -239,6 +258,12 @@ impl OnlineRoutes {
         self.available
     }
 
+    /// What the reachability probes check: the first host's first address, and the iroh relay.
+    pub(super) fn probe_targets(&self) -> super::probe::Targets {
+        let host = self.list.entries.first().and_then(|e| e.urls.first()).map(String::as_str);
+        super::probe::Targets::from_urls(host, self.list.iroh_relay())
+    }
+
     pub fn link_origin(&self) -> Option<String> {
         self.link_origin.clone()
     }
@@ -276,6 +301,15 @@ impl OnlineRoutes {
         self.online.join_close(pipe, linger);
     }
 
+    /// This device's NAT on the current network for STATUS (ADR 0027 § 1, tags 7 and 8): the class and port step
+    /// when the host's STUN servers measured them, and the server-reflexive IPv4 address.
+    pub fn nat(&self) -> (Option<szfriends_core::wire::status::Nat>, Option<[u8; 4]>) {
+        let facts = self.online.nat();
+        let nat = (facts.class != szfriends_online::nat::classifier::NatClass::Unknown)
+            .then(|| szfriends_core::wire::status::Nat { class: facts.class as u8, step: facts.step });
+        (nat, facts.public4.map(|a| a.octets()))
+    }
+
     /// Whether this device holds an approval, so answers a new computer's code through the host.
     pub fn set_holds_approval(&self, holds: bool) {
         self.online.holds_approval.store(holds, std::sync::atomic::Ordering::SeqCst);
@@ -307,8 +341,14 @@ impl State {
             .values()
             .filter(|s| s.meta.live && !s.meta.superseded && s.channel.is_established() && !s.channel.is_closed());
         for session in carrying {
-            let route = session.channel.initiator_route();
+            let mut route = session.channel.initiator_route();
             let ours = matches!(route, RouteMethod::Internet | RouteMethod::Relay);
+            // Every route at once (bit 11): a nearby route stands beside a direct Internet connection, never in its
+            // place, so the driver hears it as one that works but ranks after the Internet: its attempt is neither
+            // ended for it nor kept from starting, and it still leaves the relay for it (ADR 0020).
+            if session.channel.all_routes() && is_better(route, RouteMethod::Internet) {
+                route = RouteMethod::Bluetooth;
+            }
             if let (Some(key), false) = (session.channel.remote_identity(), ours) {
                 let best = routes.entry(*key).or_insert(RouteMethod::None);
                 if *best == RouteMethod::None || is_better(route, *best) {
@@ -323,7 +363,11 @@ impl State {
             .filter(|p| p.relation == Relation::Friend)
             .filter(|p| {
                 let live = self.sessions.live_for(&p.conversation_id);
-                live.is_none_or(|id| is_better(RouteMethod::Internet, self.sessions.map[&id].channel.initiator_route()))
+                live.is_none_or(|id| match self.runs_all_routes(id) {
+                    // Every route at once: while the group has no Internet link.
+                    true => !self.group_has_route(id, RouteMethod::Internet),
+                    false => is_better(RouteMethod::Internet, self.sessions.map[&id].channel.initiator_route()),
+                })
             })
             .filter(|p| {
                 self.has_deliverable(p)
@@ -336,6 +380,10 @@ impl State {
         }
         // Our other devices with no session better than a direct Internet connection (nearby/own.rs).
         wanted.extend(self.own_devices_to_reach_online());
+        // Mobile data alone with Use mobile data off: nobody is reached over the Internet or the relay (cellular.rs).
+        if self.mobile_data_off() {
+            wanted.clear();
+        }
         let own_devices = self.own_devices_online();
         let me = self.identity.public_key();
         if let Some(online) = self.online.as_mut() {
@@ -360,16 +408,31 @@ impl State {
         let Ok(identity) = Identity::from_secret_item(&self.identity.secret_item()) else { return };
         let (target, token) = (request.target_friends_id.clone(), *token);
         let invite = self.store.invite_token_for_id_request(&request.conversation_id);
+        let chain = self.chain_for_request_by_id();
         let frame = Box::new(move |h: &[u8]| {
             let mut frame = szfriends_identity::request_by_id::make_frame(&identity, &target, &token, &secret, h)?;
             // From a friend link: its invite, bound to this session (friend_links.rs).
             if let Some(proof) = invite.and_then(|invite| szfriends_core::crypto::invite::invite_proof(&invite, h)) {
                 frame = frame.with(szfriends_core::wire::tag::INVITE_PROOF, proof.to_vec());
             }
+            if let Some(chain) = chain {
+                frame = frame.with(szfriends_core::wire::tag::CHAIN, chain);
+            }
             frame.encode().ok()
         });
         let number = u64::from_be_bytes(token[..8].try_into().expect("8 bytes"));
         online.online.request_by_id(number, &request.target_friends_id, frame);
+    }
+
+    /// On a computer other than its profile's first, the chain an Add by ID request carries: every computer of a
+    /// profile listens online under the profile's first key, so the holder needs the chain to call this one back.
+    /// None on a first computer, or when the chain would not fit the host's setup payload beside the request.
+    fn chain_for_request_by_id(&self) -> Option<Vec<u8>> {
+        /// The host forwards setup payloads of up to 4,096 bytes; the request and the session's overhead take the rest.
+        const CHAIN_IN_REQUEST_MAX: usize = 3_200;
+        let me = self.identity.public_key();
+        let (root, chain) = membership(&self.store, &me)?;
+        chain.filter(|c| root != me && c.len() <= CHAIN_IN_REQUEST_MAX)
     }
 
     /// What the online thread reported.
@@ -388,11 +451,19 @@ impl State {
                 }
             }
             OnlineEvent::Stream { friend, stream, route, initiator } => {
-                self.online_stream(friend, stream, route, initiator)
+                self.online_stream(friend, LinkStream::Online(stream), route, initiator)
             }
+            #[cfg(feature = "quic")]
+            OnlineEvent::QuicStream { friend, stream, route, initiator } => {
+                self.online_stream(friend, LinkStream::Quic(stream), route, initiator)
+            }
+            #[cfg(not(feature = "quic"))]
+            OnlineEvent::QuicStream { stream, .. } => match stream {},
             OnlineEvent::Reserved(id, attestation) => self.friends_id_reserved(&id, attestation),
+            OnlineEvent::DirectTry { friend, trying, direct } => self.routes_direct_try(friend, trying, direct),
             OnlineEvent::PreJoinReleased(released) => self.pre_join_released(released),
             OnlineEvent::HostList(list) => {
+                crate::nearby::quic::set_relay(list.iroh_relay());
                 if let Some(online) = self.online.as_mut() {
                     online.list = list;
                 }
@@ -423,10 +494,14 @@ impl State {
     fn online_stream(
         &mut self,
         friend: [u8; 32],
-        stream: szfriends_online::transport::ChannelStream,
+        stream: LinkStream,
         route: szfriends_online::transport::Route,
         initiator: bool,
     ) {
+        if self.mobile_data_off() {
+            log!("online: a session with a friend refused: Use mobile data is off, and it is the only network");
+            return;
+        }
         let known = self.online.as_ref().map(|o| o.directory.lock().unwrap_or_else(|e| e.into_inner()).friends.clone());
         let known = known.and_then(|f| f.get(&friend).cloned());
         let channel = match (initiator, known) {
@@ -460,7 +535,14 @@ impl State {
                 });
                 SecureChannel::responder(ChannelIdentity::new(&self.identity), None, policy)
             }
-            (true, None) => return stream.writer.close(),
+            (true, None) => {
+                return match stream {
+                    LinkStream::Online(stream) => stream.writer.close(),
+                    #[cfg(feature = "quic")]
+                    LinkStream::Quic(stream) => stream.split().1.finish(std::time::Duration::ZERO),
+                    _ => {}
+                }
+            }
         };
         self.trace_online_stream(&friend, route.method(), initiator);
         let own = self.is_own_device(&friend);
@@ -476,7 +558,7 @@ impl State {
         };
         let conversation = self.store.person_with_identity_key(&friend).ok().flatten().map(|p| p.conversation_id);
         let id = self.reserve_session_id();
-        if self.adopt_session_id(id, channel, LinkStream::Online(stream), meta).is_some() && initiator {
+        if self.adopt_session_id(id, channel, stream, meta).is_some() && initiator {
             if let Some(session) = self.sessions.map.get_mut(&id) {
                 session.conversation = conversation;
             }

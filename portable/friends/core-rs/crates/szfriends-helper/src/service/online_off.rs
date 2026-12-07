@@ -24,6 +24,26 @@ impl OnlineRoutes {
     pub fn network_changed(&self) {
         match *self {}
     }
+
+    pub fn is_available(&self) -> bool {
+        match *self {}
+    }
+
+    pub(super) fn probe_targets(&self) -> super::probe::Targets {
+        match *self {}
+    }
+
+    pub fn try_direct_now(&self, _device: [u8; 32]) {
+        match *self {}
+    }
+
+    pub fn open_relay_now(&self, _device: [u8; 32]) {
+        match *self {}
+    }
+
+    pub fn nat(&self) -> (Option<szfriends_core::wire::status::Nat>, Option<[u8; 4]>) {
+        match *self {}
+    }
 }
 
 impl State {

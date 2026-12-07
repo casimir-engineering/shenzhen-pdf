@@ -1,6 +1,6 @@
 [package]
 name = "szfriends-helper"
-description = "Shenzhen Friends helper for Windows and Linux desktops: the core behind the client-protocol socket"
+description = "Shenzhen Friends helper for Windows, Linux and macOS: the core behind the client-protocol socket"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ path = "src/main.rs"
 [features]
 # What the desktop helper ships with: online everywhere, and Bluetooth through BlueZ on Linux (the feature compiles
 # nothing elsewhere).
-default = ["online", "bluetooth"]
+default = ["online", "bluetooth", "quic"]
 # Friends over the Internet: the host connection and the data-channel stack (szfriends-online). Phone apps leave it
 # out until it fits their size budget (ADR 0015 § 12); without it the service is nearby only.
 online = ["dep:szfriends-online"]
@@ -28,6 +28,14 @@ testing = ["szfriends-helper-sys/testing"]
 # the system's bluetoothd over the system bus. Its hardware tests run only where there is a radio
 # (tests/bluez_hardware.rs). Phones and the Tauri plugin leave it out.
 bluetooth = ["dep:bluer", "dep:tokio", "dep:futures", "dep:dbus"]
+# Friends protocol 3 (ADR 0028 § 2): one iroh endpoint for every IP path, beside TCP on LAN (its port advertised as
+# `q=` in the DNS-SD entry) and beside the data channels online. On in the desktop helper and the phone builds; without
+# it the helper is a protocol 2 helper.
+quic = ["dep:szfriends-iroh", "szfriends-online?/quic"]
+# Test builds only, never a default nor in a release: network conditions set at run time (rate, delay, jitter, loss,
+# blocks per route kind, Wi-Fi dropped, Android's real cellular) through a control port on 127.0.0.1 (`src/netsim/`,
+# tools/netsim). A helper built with it logs `netsim compiled in` at every start.
+netsim = ["szfriends-iroh?/netsim"]
 
 [dependencies]
 szfriends-core.workspace = true
@@ -39,14 +47,19 @@ rusqlite.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 hex.workspace = true
+# Reachability probes name the interface a packet left by (service/probe.rs).
+if-addrs = "0.15"
 szfriends-helper-sys = { path = "../szfriends-helper-sys" }
 szfriends-online = { path = "../szfriends-online", optional = true }
+szfriends-iroh = { path = "../szfriends-iroh", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "net"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "net", "event"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 # DNS-SD beside Avahi (ADR 0015 § 9); no async runtime.
 mdns-sd = { version = "0.20", default-features = false }
 bluer = { version = "0.17", optional = true, default-features = false, features = ["bluetoothd", "l2cap"] }

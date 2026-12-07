@@ -44,3 +44,17 @@ pub(super) fn friends(store: &Store) -> HashMap<[u8; 32], OnlineFriend> {
     }
     friends
 }
+
+impl super::OnlineRoutes {
+    /// ADR 0027: the route planner asks for a direct try toward this device now (its attempt standing by tries at
+    /// once; none running, one starts).
+    pub fn try_direct_now(&self, device: [u8; 32]) {
+        self.online.try_direct_now(device);
+    }
+
+    /// ADR 0027 rule 5: the route planner opens the relay toward this device now (its attempt standing by opens it;
+    /// none running, one starts and opens it when its checks fail).
+    pub fn open_relay_now(&self, device: [u8; 32]) {
+        self.online.open_relay_now(device);
+    }
+}

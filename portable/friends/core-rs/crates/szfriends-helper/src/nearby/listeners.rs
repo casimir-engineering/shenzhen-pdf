@@ -1,5 +1,7 @@
 //! The TCP listeners nearby friends connect to: each on its own accept thread, reporting connections to the service
-//! with the listener they came through and the address they count under for admission (`txt::admission_key`).
+//! with the listener they came through and the address they count under for admission (`txt::admission_key`). Where
+//! this helper speaks protocol 3, its entries also carry the iroh endpoint's port (`quic.rs`), which takes connections
+//! on every interface for the whole run.
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
@@ -33,6 +35,8 @@ pub enum Binding {
 pub struct Listener {
     port: u16,
     stop: Arc<AtomicBool>,
+    /// Whether its entry advertises the iroh endpoint's port as `q=` (Friends protocol 3).
+    quic: bool,
 }
 
 fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, public: bool, id: String, sink: Arc<Sink>) {
@@ -86,8 +90,9 @@ fn random_index(bound: usize) -> usize {
 }
 
 impl Listener {
-    /// Binds per `binding` and starts accepting; `id` names the listener for admission ("hidden", "public").
-    pub fn start(binding: &Binding, public: bool, id: &str, sink: Arc<Sink>) -> std::io::Result<Self> {
+    /// Binds per `binding` and starts accepting; `id` names the listener for admission ("hidden", "public"). With
+    /// `quic`, its entry advertises the iroh endpoint's port.
+    pub fn start(binding: &Binding, public: bool, id: &str, sink: Arc<Sink>, quic: bool) -> std::io::Result<Self> {
         let mut last = std::io::Error::new(ErrorKind::AddrNotAvailable, "no address to listen on");
         for address in candidates(binding) {
             match TcpListener::bind(address) {
@@ -109,7 +114,7 @@ impl Listener {
                     std::thread::Builder::new()
                         .name("szfriends-listen".into())
                         .spawn(move || accept_loop(listener, thread_stop, public, id, sink))?;
-                    return Ok(Self { port, stop });
+                    return Ok(Self { port, stop, quic });
                 }
                 Err(error) => last = error,
             }
@@ -119,6 +124,11 @@ impl Listener {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The iroh endpoint's UDP port, for the entry's `q=`.
+    pub fn quic_port(&self) -> Option<u16> {
+        self.quic.then(super::quic::port).flatten()
     }
 }
 

@@ -26,6 +26,10 @@ path = "src/lib.rs"
 online = ["szfriends-helper/online"]
 # Test builds of the app (Shenzhen 3D's friends-smoke): Config::state_dir is honoured in a release build too.
 test-homes = []
+# Test builds only, never a release (Shenzhen 3D's friends-netsim, android-release.mjs --netsim): the core's
+# network-conditions tool, its control port on 127.0.0.1:47300 and, on Android, the phone's real cellular network
+# (tools/netsim; core-rs/README.md § Network conditions).
+netsim = ["szfriends-helper/netsim"]
 
 [dependencies]
 tauri = { version = "2.12", default-features = false }
@@ -49,6 +53,9 @@ libc = "0.2"
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 tauri = { version = "2.12", default-features = false, features = ["wry"] }
 base64 = "0.22"
+# Phones: QUIC on LAN and direct Wi-Fi (Friends protocol 3, ADR 0028), in the core they embed. Desktops reach the
+# helper process, which has it.
+szfriends-helper = { path = "../core-rs/crates/szfriends-helper", default-features = false, features = ["quic"] }
 
 # Dropped files' paths from the system's webview (src/drops/): the crates and versions Tauri's wry runtime uses.
 [target.'cfg(windows)'.dependencies]
@@ -83,3 +90,9 @@ missing_debug_implementations = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The core's iroh and noq-proto, 1.6.0 with Friends' changes (`core-rs/vendor/iroh/src/szf.rs`); a patch applies only
+# from the workspace being built.
+[patch.crates-io]
+iroh = { path = "../core-rs/vendor/iroh" }
+noq-proto = { path = "../core-rs/vendor/noq-proto" }

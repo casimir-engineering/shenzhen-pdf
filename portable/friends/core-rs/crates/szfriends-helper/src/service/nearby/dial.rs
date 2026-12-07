@@ -20,11 +20,13 @@ use szfriends_core::session::HandshakeOptions;
 use szfriends_core::store::{unix_now, OutboxEvent, OutboxState, Person, Relation};
 use szfriends_core::wire::{Fields, Pattern, RouteMethod};
 
+use super::phone_dials::Dialed;
 use super::{DialPlan, Purpose};
 
 /// Test builds only (SZFRIENDS_TEST_INTERNET_ONLY when the core is compiled; szfriends_online::order says more).
 const TEST_INTERNET_ONLY: bool = option_env!("SZFRIENDS_TEST_INTERNET_ONLY").is_some();
-/// Test builds only (SZFRIENDS_TEST_BLUETOOTH_ONLY when the core is compiled): our own devices only over Bluetooth.
+/// Test builds only (SZFRIENDS_TEST_BLUETOOTH_ONLY when the core is compiled): own devices and friends only over
+/// Bluetooth, and nothing online.
 pub(crate) const TEST_BLUETOOTH_ONLY: bool = option_env!("SZFRIENDS_TEST_BLUETOOTH_ONLY").is_some();
 use crate::service::sessions::deliverable;
 use crate::service::State;
@@ -166,7 +168,7 @@ impl State {
             return self.trace_routes(conversation, format!("not dialed: session #{id} with another of their devices"));
         }
         let now = unix_now();
-        let attempts = self.nearby.racer.attempts(candidate, self.nearby.merger.matcher(), now);
+        let attempts = self.usable_attempts(candidate, now);
         if attempts.is_empty() && live.is_none() && deliverable {
             // Every route to them is backing off: look again when the first backoff ends. A sooner reconsider would
             // otherwise take the place of the one the failure asked for, and nothing would dial them until the next
@@ -188,8 +190,24 @@ impl State {
             .map(|r| format!("{r} skipped (backing off, or not usable here)"))
             .collect();
         let mut started = false;
+        // Every route at once (bit 11 on both sides): each route with no link of the group opens beside it, as a lane
+        // (`lanes.rs`); none is dialed to replace the one carrying. Bluetooth's lane is the planner's (rule 4 says
+        // which side dials it).
+        let beside = live.filter(|id| self.runs_all_routes(*id));
         for attempt in attempts {
             let route = attempt.sighting.route;
+            if let Some(head) = beside {
+                if self.group_has_route(head, route) {
+                    notes.push(format!("{route} not dialed (a link of the group runs on it)"));
+                } else if route == RouteMethod::Bluetooth {
+                    notes.push(format!("{route} left to the route planner's lane"));
+                } else if self.open_lane(head, route) {
+                    notes.push(format!("{route} lane dialing beside session #{head}"));
+                } else {
+                    notes.push(format!("{route} lane not dialed now"));
+                }
+                continue;
+            }
             if !should_start(&attempt, current) {
                 notes.push(format!("{route} not dialed (no better than the live {current})"));
                 continue;
@@ -197,9 +215,17 @@ impl State {
             let options = self.ik_options(person, route);
             let mut plan = self.plan(&attempt.sighting, Purpose::Friend, options);
             plan.conversation = Some(conversation.clone());
-            let dialing = self.dial(plan, attempt.delay);
+            // A phone dials a Mac over Bluetooth itself, faster (phone_dials.rs): the Mac's own dial waits for it,
+            // unless the phone's STATUS said it does not see us or cannot scan (ADR 0027 rule 4): then nobody else
+            // would dial, and a transfer whose LAN just died would wait 8 s for nothing.
+            let delay = if self.peer_leaves_bluetooth_dial(conversation) {
+                attempt.delay
+            } else {
+                self.bluetooth_dial_delay(attempt.sighting.method, Dialed::Person(person.identity_key), attempt.delay)
+            };
+            let dialing = self.dial(plan, delay);
             notes.push(match dialing {
-                true => format!("{route} dialing in {:.1} s", attempt.delay),
+                true => format!("{route} dialing in {delay:.1} s"),
                 false => format!("{route} already being dialed"),
             });
             started |= dialing;
@@ -344,8 +370,11 @@ impl State {
         if TEST_INTERNET_ONLY && matches!(plan.purpose, Purpose::OwnDevice | Purpose::Friend | Purpose::Lane) {
             return false;
         }
-        // A test build that measures Bluetooth between our own devices dials them on nothing else.
-        if TEST_BLUETOOTH_ONLY && plan.purpose == Purpose::OwnDevice && plan.method != Method::Bluetooth {
+        // A test build that measures Bluetooth dials our own devices and friends on nothing else.
+        if TEST_BLUETOOTH_ONLY
+            && matches!(plan.purpose, Purpose::OwnDevice | Purpose::Friend)
+            && plan.method != Method::Bluetooth
+        {
             return false;
         }
         if self.nearby.dialing.contains(&plan.dial_key) || !self.nearby.has_adapter(plan.method) {
@@ -361,7 +390,51 @@ impl State {
         let (due, waiting): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.nearby.staged).into_iter().partition(|(at, _)| *at <= now);
         self.nearby.staged = waiting;
+        // A Bluetooth lane to another of our devices carries a copy that waits for it: it goes before other Bluetooth
+        // dials, which wait while it is due or running (a phone's radio opens one link after another, and three
+        // friends' dials once held a copy's lane back past the Mac's 8 s). A Bluetooth dial that only upgrades a
+        // friend's live session while nothing waits for it goes only when no other Bluetooth dial runs.
+        let copy_lane = |plan: &DialPlan| {
+            plan.method == Method::Bluetooth
+                && plan.purpose == Purpose::Lane
+                && plan.conversation.as_deref().is_some_and(|c| crate::service::routes::own_device(c).is_some())
+        };
+        let copy_lane_due = due.iter().any(|(_, p)| copy_lane(p)) || self.nearby.dials.values().any(copy_lane);
+        let mut bluetooth_running = self.nearby.dials.values().filter(|p| p.method == Method::Bluetooth).count();
+        let mut due = due;
+        due.sort_by_key(|(_, p)| !copy_lane(p));
         for (_, plan) in due {
+            if plan.method == Method::Bluetooth && !copy_lane(&plan) {
+                let idle_upgrade = plan.purpose == Purpose::Friend
+                    && plan.conversation.as_deref().is_some_and(|c| {
+                        self.sessions.live_for(c).is_some()
+                            && self
+                                .store
+                                .person_with_conversation(c)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|p| !self.has_deliverable(&p))
+                    });
+                let why = if copy_lane_due {
+                    Some("held: a Bluetooth lane for a copy with another of our devices goes first")
+                } else if idle_upgrade && bluetooth_running > 0 {
+                    Some("held: an idle friend's Bluetooth dial waits for the one running")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    if !self.nearby.held_logged.contains(&plan.dial_key) {
+                        self.nearby.held_logged.insert(plan.dial_key.clone());
+                        self.trace_dial(&plan, None, why);
+                    }
+                    self.nearby.staged.push((now + 1.0, plan));
+                    continue;
+                }
+            }
+            self.nearby.held_logged.remove(&plan.dial_key);
+            if plan.method == Method::Bluetooth {
+                bluetooth_running += 1;
+            }
             let live = match plan.purpose {
                 Purpose::Friend => plan.conversation.as_deref().and_then(|c| self.sessions.live_for(c)),
                 // Another of our devices: the session carrying our sync with it.
@@ -371,10 +444,26 @@ impl State {
             // Nor is a dial to a device while another of theirs carries the conversation (reach_person).
             let elsewhere = plan.purpose == Purpose::Friend
                 && live.is_some_and(|id| self.with_other_device(id, plan.options.expected_identity.as_ref()));
+            // Every route at once: pointless only on a route the group has; otherwise only when no faster.
             let pointless = elsewhere
-                || live.is_some_and(|id| !is_better(plan.route, self.sessions.map[&id].channel.initiator_route()));
-            if self.nearby.shut_down || pointless {
-                if elsewhere {
+                || live.is_some_and(|id| match self.runs_all_routes(id) {
+                    true => self.group_has_route(id, plan.route),
+                    false => !is_better(plan.route, self.sessions.map[&id].channel.initiator_route()),
+                });
+            // A VPN may have come to keep the LAN off since the dial was planned: this side's network moved, or the
+            // peer's STATUS came (usable_attempts).
+            let pair = match plan.purpose {
+                Purpose::Friend => plan.conversation.clone(),
+                Purpose::OwnDevice => plan.options.expected_identity.map(|d| crate::service::routes::own_key(&d)),
+                _ => None,
+            };
+            let lan_blocked = pair.is_some()
+                && matches!(plan.route, RouteMethod::Lan | RouteMethod::PeerToPeerWifi)
+                && self.lan_blocked_for(pair.as_deref());
+            if self.nearby.shut_down || pointless || lan_blocked {
+                if lan_blocked {
+                    self.trace_dial(&plan, None, "dropped: a VPN keeps this route off the LAN now");
+                } else if elsewhere {
                     self.trace_dial(&plan, None, "dropped: a session with another of their devices went live");
                 } else if pointless {
                     self.trace_dial(&plan, None, "dropped: a session as good went live meanwhile");
@@ -383,6 +472,8 @@ impl State {
                 continue;
             }
             let dial = self.nearby.next_dial_id();
+            // Friends protocol 3: which device the dial is for, so the adapter can reach its iroh endpoint.
+            crate::nearby::quic::expect(&plan.endpoint, plan.options.expected_identity);
             let adapter = self.nearby.adapters.iter_mut().find(|a| a.method() == plan.method);
             let started = adapter.is_some_and(|a| a.dial(&plan.endpoint, dial));
             if started {
@@ -390,6 +481,9 @@ impl State {
                 // session (they may not see us). The dial's number shows on the line that says how it ended.
                 let why = match live.and_then(|id| self.sessions.map.get(&id)) {
                     _ if plan.lane.is_some() => "opening a lane".to_owned(),
+                    Some(s) if self.runs_all_routes(live.unwrap_or(0)) => {
+                        format!("opening: beside session #{} on {}", live.unwrap_or(0), s.meta.race_route(&s.channel))
+                    }
                     Some(s) => format!(
                         "opening: faster than session #{} on {}",
                         live.unwrap_or(0),
@@ -410,6 +504,9 @@ impl State {
     /// Unreachable endpoints are normal (a device that just left); only a person's own attempts back off.
     pub(crate) fn dial_failed(&mut self, plan: &DialPlan) {
         self.lane_dial_failed(plan);
+        if let (RouteMethod::Bluetooth, Some(key)) = (plan.route, plan.conversation.as_deref()) {
+            self.bluetooth_failed(key, std::time::Instant::now());
+        }
         match (&plan.purpose, &plan.attempt_key, &plan.conversation) {
             (Purpose::Browse, _, _) => self.browse_failed(&plan.endpoint),
             (_, Some(key), _) => self.by_id_attempt_failed(key),

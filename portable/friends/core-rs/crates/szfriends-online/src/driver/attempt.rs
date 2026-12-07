@@ -1,7 +1,8 @@
 //! One attempt toward one friend (`SZFriendsOnlineAttempt.m`): its signalling here, IK message 1 carrying the offer,
 //! the answer in message 2, then Noise transport messages carrying descriptions, candidates, NAT classes and the
 //! order's signals, several items per payload so the host's 64 messages per sid go far. Its connections and the
-//! order's actions are in `attempt_conn.rs`, the NAT techniques in `attempt_nat.rs`.
+//! order's actions are in `attempt_conn.rs`, its sids in `attempt_sid.rs`, the NAT techniques in `attempt_nat.rs`, its
+//! QUIC paths in `attempt_quic.rs`.
 //!
 //! Gating (lead decision 6): the offerer applies nothing remote until `read_reply` has authenticated the friend; the
 //! answerer exists only once the signalling session authenticated message 1 and the friend policy allowed it.
@@ -9,7 +10,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use super::context::{Context, OnlineFriend};
+use super::context::OnlineFriend;
 use super::{Ctx, ANSWER_TIMEOUT};
 use crate::nat::classifier::NatClass;
 use crate::nat::prober::{Hit, Prober};
@@ -61,6 +62,8 @@ pub struct Attempt {
     pub(super) next_number: usize,
     pub(super) held: HashMap<u8, Vec<Item>>,
     pub(super) offers: HashMap<Kind, (Item, u8)>,
+    /// Answerer: the DTLS fingerprint of each offer the friend made in this attempt, by connection number.
+    pub(super) offer_fingerprints: HashMap<u8, Vec<u8>>,
     pub(super) outgoing: Vec<Item>,
     pub(super) remote_nat: NatClass,
     pub(super) remote_step: i16,
@@ -74,6 +77,14 @@ pub struct Attempt {
     pub(super) answered: bool,
     pub(super) connected: bool,
     pub(super) last_route_check: f64,
+    /// When the attempt started, and when it asked for the relay: an attempt with no stream gives up at
+    /// [`ATTEMPT_LIMIT`](super::ATTEMPT_LIMIT) from the first, or [`RELAY_LIMIT`](super::RELAY_LIMIT) from the second.
+    pub(super) started: f64,
+    pub(super) relay_since: f64,
+    /// The friend ended their side while we had no stream: they are there but no path was found.
+    pub(super) friend_ended: bool,
+    #[cfg_attr(not(feature = "quic"), allow(dead_code))]
+    pub(super) quic: super::attempt_quic::QuicState,
 }
 
 impl Attempt {
@@ -95,6 +106,7 @@ impl Attempt {
             next_number: 0,
             held: HashMap::new(),
             offers: HashMap::new(),
+            offer_fingerprints: HashMap::new(),
             outgoing: Vec::new(),
             remote_nat: NatClass::Unknown,
             remote_step: 0,
@@ -108,6 +120,10 @@ impl Attempt {
             answered: false,
             connected: false,
             last_route_check: 0.0,
+            started: f64::INFINITY,
+            relay_since: f64::NEG_INFINITY,
+            friend_ended: false,
+            quic: Default::default(),
         }
     }
 
@@ -149,6 +165,38 @@ impl Attempt {
         self.connected
     }
 
+    /// When an attempt with no stream stops trying: the friend is there but nothing reached them, and trying on
+    /// costs both sides for nothing. One waiting while another route carries the session (standby) keeps going.
+    pub(super) fn give_up_at(&self) -> f64 {
+        if self.ended || self.connected || self.order.phase() == Phase::Standby {
+            return f64::INFINITY;
+        }
+        (self.started + super::ATTEMPT_LIMIT).max(self.relay_since + super::RELAY_LIMIT)
+    }
+
+    /// Whether the attempt ended having found no way to the friend (rather than being closed here or losing its sid).
+    pub fn friend_ended(&self) -> bool {
+        self.friend_ended
+    }
+
+    /// Whether the friend's message 1 on a new sid starts their side over rather than continuing this attempt: an offer
+    /// for a connection this attempt already answered, under another certificate (the friend's helper restarted, as
+    /// a phone's does when the app updates), or any offer while our own offer carries a stream they no longer have.
+    /// Continuing would apply their new candidates to a connection that is gone on their side and leave their offer
+    /// unanswered until ours times out, about 30 s.
+    pub fn started_over_by(&self, items: &[Item]) -> bool {
+        items.iter().filter(|item| item.kind == ItemType::Description).any(|item| {
+            let number = item.byte(tag::CONNECTION);
+            match self.role {
+                Role::Answerer => {
+                    let fingerprint = item.data(tag::FINGERPRINT).unwrap_or(&[]);
+                    self.offer_fingerprints.get(&number).is_some_and(|known| known.as_slice() != fingerprint)
+                }
+                Role::Offerer => self.connected && Kind::from_byte(item.byte(tag::KIND)) == Some(Kind::Direct),
+            }
+        })
+    }
+
     pub fn sid(&self) -> Option<&str> {
         self.channel.as_ref().map(|c| c.sid.as_str())
     }
@@ -164,6 +212,7 @@ impl Attempt {
     }
 
     pub fn start(&mut self, ctx: &mut Ctx<'_>) {
+        self.started = ctx.context.now();
         if self.role == Role::Offerer {
             // The offer exists only to be sealed to the friend's static key in IK message 1 (gating rule 1).
             self.answer_deadline = ctx.context.now() + ANSWER_TIMEOUT;
@@ -178,104 +227,6 @@ impl Attempt {
             self.apply_items(ctx, items);
         }
         self.flush(ctx);
-    }
-
-    // --- The sid ------------------------------------------------------------------------------------------------
-
-    /// A sid ends after 120 s or 64 messages, or when either end's host connection ends. Streams already open keep
-    /// going. An attempt with no stream has nothing left once its sid is gone: without one it could never ask for the
-    /// relay, and would only keep the next offer either side makes from being answered. An offerer that was answered
-    /// ends without a wait; the side whose connection ended asks again once it is back.
-    pub fn channel_ended(&mut self, ctx: &mut Ctx<'_>) {
-        self.channel = None;
-        if !self.connected {
-            self.finish(ctx);
-        }
-    }
-
-    /// Answerer: the same friend opened a new sid for this attempt; its message 1 continues it.
-    pub fn continue_with(&mut self, ctx: &mut Ctx<'_>, session: SignalingSession, sid: String, items: Vec<Item>) {
-        if self.ended || self.role != Role::Answerer {
-            return;
-        }
-        if let Some(old) = self.channel.take() {
-            ctx.host.close(&old.sid);
-        }
-        self.session = Some(session);
-        self.replied = false;
-        self.channel = Some(Channel { sid, ended: false });
-        self.apply_items(ctx, items);
-        if !self.replied {
-            self.reply_with(ctx, None);
-        }
-        self.flush(ctx);
-    }
-
-    pub(super) fn nat_item(&self, context: &mut Context) -> Item {
-        Item::nat(context.nat_class() as u8, context.nat_step())
-    }
-
-    /// Offerer: IK message 1 to the friend's rendezvous key, carrying `description`.
-    pub(super) fn open_sid(&mut self, ctx: &mut Ctx<'_>, description: Option<Item>) {
-        if self.opening || self.ended {
-            return;
-        }
-        let identity = ctx.context.identity.clone();
-        let session = SignalingSession::ik_initiator(
-            &identity,
-            self.friend.static_key,
-            self.friend.identity_key,
-            self.friend.request_token,
-        );
-        let mut items = vec![self.nat_item(ctx.context)];
-        let has_description = description.is_some();
-        if let Some(description) = description {
-            items.insert(0, description);
-        }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let Some((session, message)) = session.and_then(|mut s| s.opening_message(&items, now).ok().map(|m| (s, m)))
-        else {
-            self.finish(ctx);
-            return;
-        };
-        self.session = Some(session);
-        self.opening = true;
-        // A new sid must be answered again before it carries anything.
-        self.answered = self.answered && !has_description;
-        ctx.host.open(self.id, crate::signal::record::rendezvous_key(&self.peer_root()), message);
-    }
-
-    /// The host opened the sid (or not).
-    pub fn sid_opened(&mut self, ctx: &mut Ctx<'_>, sid: Option<String>) {
-        self.opening = false;
-        let Some(sid) = sid.filter(|_| !self.ended) else {
-            if !self.ended && !self.connected {
-                self.finish(ctx);
-            }
-            return;
-        };
-        if let Some(old) = self.channel.replace(Channel { sid, ended: false }) {
-            ctx.host.close(&old.sid);
-        }
-        self.answer_deadline = ctx.context.now() + ANSWER_TIMEOUT;
-    }
-
-    /// Answerer: IK message 2, with this side's answer when there is one.
-    pub(super) fn reply_with(&mut self, ctx: &mut Ctx<'_>, description: Option<Item>) {
-        let mut items = vec![self.nat_item(ctx.context)];
-        if let Some(description) = description {
-            items.insert(0, description);
-        }
-        let reply = self.session.as_mut().and_then(|s| s.reply(&items).ok());
-        let sent = match (&reply, &self.channel) {
-            (Some(reply), Some(channel)) => ctx.host.send(&channel.sid, reply),
-            _ => false,
-        };
-        if !sent {
-            self.finish(ctx);
-            return;
-        }
-        self.replied = true;
     }
 
     // --- Sending ------------------------------------------------------------------------------------------------
@@ -294,6 +245,7 @@ impl Attempt {
 
     /// Everything waiting goes in as few payloads as fit (called after each input, so a burst goes together).
     pub fn flush(&mut self, ctx: &mut Ctx<'_>) {
+        self.quic_poll(ctx);
         if self.ended || self.outgoing.is_empty() {
             return;
         }
@@ -349,7 +301,8 @@ impl Attempt {
 
     /// Offerer only: the newest description waiting goes in the new IK message 1; the rest follows once answered.
     fn reopen_sid(&mut self, ctx: &mut Ctx<'_>) {
-        let Some(index) = self.outgoing.iter().rposition(|i| i.kind == ItemType::Description) else { return };
+        let opens = |i: &Item| matches!(i.kind, ItemType::Description);
+        let Some(index) = self.outgoing.iter().rposition(opens) else { return };
         let description = self.outgoing.remove(index);
         self.open_sid(ctx, Some(description));
     }
@@ -426,13 +379,15 @@ impl Attempt {
                 }
                 ItemType::CandidatesEnd if ready != Some((true, true)) => self.hold(item, number),
                 ItemType::Nat => self.apply_nat(ctx, &item),
+                ItemType::Iroh => self.quic_item(ctx, &item),
                 ItemType::Start => {
                     if let Some(kind) = kind {
                         self.apply_start(ctx, kind);
                     }
                 }
                 ItemType::End => {
-                    // The friend's side of this attempt is over (a better route won, or they cancelled).
+                    // The friend's side of this attempt is over (a better route won, they cancelled, or they gave up).
+                    self.friend_ended = !self.connected;
                     self.finish(ctx);
                     return;
                 }
@@ -443,6 +398,9 @@ impl Attempt {
 
     fn apply_description(&mut self, ctx: &mut Ctx<'_>, item: &Item, number: u8, kind: Kind) {
         if self.role == Role::Answerer {
+            if let Some(fingerprint) = item.data(tag::FINGERPRINT) {
+                self.offer_fingerprints.entry(number).or_insert_with(|| fingerprint.to_vec());
+            }
             if !self.slots.contains_key(&number) {
                 self.answerer_offer_arrived(ctx, item.clone(), number, kind);
             }

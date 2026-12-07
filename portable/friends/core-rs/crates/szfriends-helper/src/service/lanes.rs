@@ -4,16 +4,27 @@
 //! `transfer::scheduler`) hears the group's lanes, the WANTs, HAVEs, writes and bytes heard, gives each block to a
 //! lane and asks for lanes, which this side dials on the friend's routes; the other side admits a lane whose token names a free index of the group, or closes it with CLOSE
 //! `LaneRefused`. Lanes never race, never carry a conversation of their own and never count against the person's
-//! backoff: every frame on a lane is handled as if it came on the group's first session, and the first session's end
-//! ends its lanes. `blocks.rs` spreads whole blocks over the group's live lanes.
+//! backoff: every frame on a lane is handled as if it came on the group's first session. `blocks.rs` spreads whole
+//! blocks over the group's live lanes.
+//!
+//! Every route at once (the owner's rule, capability bit 11 on both sides): a session of its own with the same device
+//! that comes up beside the first (a crossed dial, the Internet's beside a nearby one, a phone's Bluetooth dial) joins
+//! the group as a member instead of racing it (`join_group`): it carries no conversation of its own, its frames are the
+//! first session's, and the scheduler stripes blocks over it like any lane. Nothing is closed because another route is
+//! faster. When the first session ends (its link dead, its network gone), the group goes on: the live lane or member
+//! with the lowest index carries the conversation, the files moving by blocks, the ACKs awaited and what was queued
+//! (`promote_lane`); the dead session's blocks go back to the others at once, and nothing starts again. Both sides
+//! pick the same one: a token lane's index is its token's, a member's is 16 + its route's rank (`LaneGroup::join`).
 //!
 //! Lanes the scheduler asks for open one per route the friend's device is seen on, never the relay (the scheduler's
-//! rules: Bluetooth only while the others measure below 4 MB/s, direct Wi-Fi only where it keeps the device on its
-//! network). Another lane on the same route is never opened here: the helper decrypts on one thread, so it would add
-//! no core, and nothing reports `cpu_bound`.
+//! rules: every live route carries at once, each by its rate, so Bluetooth is asked for beside any lane while a file
+//! moves; direct Wi-Fi only where it keeps the device on its network). A lane stays until it is dead (the scheduler
+//! closes one silent 10 s) or its session ends. Another lane on the same route is never opened here: the helper
+//! decrypts on one thread, so it would add no core, and nothing reports `cpu_bound`.
 //!
-//! The sync session with another of the person's own devices forms a group too; its lanes (Bluetooth only, dialed by
-//! either side for a copy) are `own_lanes.rs`'s.
+//! The sync session with another of the person's own devices forms a group too (`own_lanes.rs`): every route at once,
+//! it takes members and outlives its first session as a friend's does, and the next link carries the sync; with a
+//! peer that races, its lanes (Bluetooth only, dialed by either side for a copy) end with the sync session.
 
 use std::collections::HashMap;
 
@@ -28,9 +39,21 @@ use super::nearby::{DialPlan, Purpose};
 use super::State;
 use crate::log;
 
-/// A route whose lane failed or closed is dialed again after this long; while the relay carries the group's first
-/// session, after [`RELAY_PROBE_SECONDS`] (ADR 0020).
-pub(crate) const REDIAL_SECONDS: f64 = 10.0;
+/// How long after a route's lane failed or closed it is dialed again while still wanted (ADR 0027 rule 4): 2 s for
+/// Bluetooth, whose link setup holds the radio, 1 s for the others.
+pub(crate) fn redial_seconds(route: RouteMethod) -> f64 {
+    if route == RouteMethod::Bluetooth {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// A first session that heard nothing this long while a file moves is on its way out (ADR 0027 rule 5): a fast route
+/// hears parts, HAVEs or a PING every second, so half a second of silence is a route gone, or going. No lane is dialed
+/// beside it (the peer may have ended it already and would refuse the lane's token), and a session the peer dials
+/// meanwhile joins its group (or, with a peer that races, wins the race against it: `nearby/links.rs`).
+pub(crate) const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// One group's scheduler (or the first session's alone), and the transfers it knows by key.
 pub struct Schedule {
@@ -141,7 +164,8 @@ impl State {
         self.sessions.groups.head_of.get(&id).copied().unwrap_or(id)
     }
 
-    /// A first session just adopted: a group, when it negotiated fast transfers.
+    /// A first session just adopted, or standing by with another of the person's computers: a group, when it
+    /// negotiated fast transfers.
     pub(crate) fn form_group(&mut self, id: u64) {
         self.form_group_with(id, None);
     }
@@ -170,7 +194,7 @@ impl State {
         self.sessions.groups.by_head.insert(id, group);
     }
 
-    /// The first session ended or lost the race: its lanes close with it.
+    /// The first session ended with no live lane or member left, or lost the race (a peer that races): its lanes close.
     pub(crate) fn end_group(&mut self, head: u64) {
         self.boost_group_ended(head);
         self.sessions.groups.schedules.remove(&head);
@@ -190,8 +214,17 @@ impl State {
             }
             let head = self.head_of(id);
             let fast = session.channel.fast_transfers();
+            let route = session.meta.race_route(&session.channel);
+            // A member came up on a one-lane route (Bluetooth) while this lane was dialed: the older live one stays.
+            let taken = |group: &Group| {
+                szfriends_core::session::lanes::one_lane_only(route) && group.lanes.live_on(route, id).is_some()
+            };
             match self.sessions.groups.by_head.get_mut(&head) {
-                Some(group) if fast => group.lanes.lane_up(id),
+                Some(group) if fast && !taken(group) => group.lanes.lane_up(id),
+                Some(_) if fast => {
+                    log!("lane #{id} closes: #{head}'s group already has a live {route} link");
+                    self.close(id, CloseReason::Normal);
+                }
                 _ => self.close(id, CloseReason::Normal),
             }
             return true;
@@ -230,13 +263,15 @@ impl State {
         true
     }
 
-    /// A session ended: a lane leaves its group and its blocks go back to the others; a first session ends its group.
+    /// A session ended: a lane or member leaves its group and its blocks go back to the others; a first session hands
+    /// the group to its first live lane or member, and ends it only when none is left.
     pub(crate) fn lane_closed(&mut self, id: u64) {
         if self.sessions.groups.by_head.contains_key(&id) {
             let superseded = self.sessions.map.get(&id).is_none_or(|s| s.meta.superseded);
-            // An own-device group ends with its sync session: its lanes carry copies only, never the sync.
+            // An own-device group with a peer that races ends with its sync session: its lanes carry copies only.
+            // Every route at once, it goes on as a friend's does, and the next link carries the sync.
             let own = self.sessions.groups.by_head.get(&id).is_some_and(|g| g.device.is_some());
-            if superseded || own || !self.promote_lane(id) {
+            if superseded || (own && !self.runs_all_routes(id)) || !self.promote_lane(id) {
                 self.end_group(id);
             }
             return;
@@ -254,57 +289,6 @@ impl State {
         self.lane_lost(head, id);
     }
 
-    /// The first session's route went (cut or silent) while lanes live (ADR 0018 § 6: the group goes on with the
-    /// rest): the lowest live lane carries the conversation from now on, with its files by blocks and the ACKs they
-    /// await; what was written on the first session and not acknowledged goes again on it. `false` when no lane is
-    /// live, and the group ends.
-    fn promote_lane(&mut self, id: u64) -> bool {
-        let Some(mut group) = self.sessions.groups.by_head.remove(&id) else { return false };
-        if group.lanes.lane_down(id) {
-            self.sessions.groups.by_head.insert(id, group);
-            return false;
-        }
-        let head = group.lanes.first();
-        let Some(old) = self.sessions.map.get_mut(&id) else { return false };
-        let conversation = old.conversation.take();
-        let adopted = std::mem::take(&mut old.meta.adopted);
-        let carried = (
-            std::mem::take(&mut old.block_senders),
-            std::mem::take(&mut old.block_receivers),
-            std::mem::take(&mut old.expecting),
-            std::mem::take(&mut old.senders),
-            std::mem::take(&mut old.receivers),
-        );
-        let lost: Vec<String> = old.in_flight.drain().collect();
-        for entry in lost {
-            let _ = self.store.apply_outbox_event(&entry, szfriends_core::store::OutboxEvent::SessionLost);
-        }
-        let Some(new) = self.sessions.map.get_mut(&head) else { return false };
-        new.conversation = conversation.clone();
-        new.meta.adopted = adopted;
-        (new.block_senders, new.block_receivers, new.expecting, new.senders, new.receivers) = carried;
-        for send in new.block_senders.values_mut() {
-            send.lanes.remove(&id);
-        }
-        self.sessions.groups.head_of.remove(&head);
-        for first in self.sessions.groups.head_of.values_mut() {
-            *first = head;
-        }
-        self.sessions.groups.by_head.insert(head, group);
-        if let Some(schedule) = self.sessions.groups.schedules.remove(&id) {
-            self.sessions.groups.schedules.insert(head, schedule);
-        }
-        self.leaves_again(head, id);
-        self.boost_group_moved(id, head);
-        self.sessions.groups.late_answered.retain(|(lane, _, _)| *lane != id);
-        log!("lane {head} carries the conversation: its first session {id} ended");
-        if conversation.is_some() {
-            self.deliver_pending(head);
-        }
-        self.changed();
-        true
-    }
-
     /// A lane's dial did not connect.
     pub(crate) fn lane_dial_failed(&mut self, plan: &DialPlan) {
         let Some((head, provisional)) = plan.lane else { return };
@@ -315,6 +299,8 @@ impl State {
         if let Some(group) = self.sessions.groups.by_head.get_mut(&head) {
             group.lanes.lane_down(provisional);
             group.copy_lanes.remove(&provisional);
+            // The redial gap counts from the failure (ADR 0027 rule 4).
+            group.dialed.insert(plan.route, unix_now());
         }
     }
 
@@ -403,30 +389,37 @@ impl State {
             return None; // online lanes are data channels in the peer connection: not built yet
         }
         let session = self.sessions.map.get(&head)?;
+        if self.head_quiet(head, QUIET) {
+            return None;
+        }
         let (Some(conversation), Some(remote_static)) =
             (session.conversation.clone(), session.channel.remote_static().copied())
         else {
             return None;
         };
+        if route == RouteMethod::Bluetooth && self.bluetooth_waiting(&conversation) {
+            return None;
+        }
         let group = self.sessions.groups.by_head.get(&head)?;
         let identity = *group.lanes.identity();
         let now = unix_now();
-        let relayed = session.meta.race_route(&session.channel) == RouteMethod::Relay;
-        let redial = if relayed { super::nearby::RELAY_PROBE_SECONDS } else { REDIAL_SECONDS };
-        if group.dialed.get(&route).is_some_and(|at| now - at < redial) {
+        if group.dialed.get(&route).is_some_and(|at| now - at < redial_seconds(route)) {
             return None;
         }
+        let person = self.store.person_with_conversation(&conversation).ok().flatten()?;
+        // The same computer as the first session: a lane to another of the person's computers fails its handshake
+        // (the first session's static key is not theirs) and was dialed again at every redial.
+        let computer = self.friend_computer_name(&person, &identity);
         let sighting = self
             .nearby
             .merger
             .candidates()
             .iter()
-            .filter(|c| c.conversation_id.as_deref() == Some(conversation.as_str()))
+            .filter(|c| c.conversation_id.as_deref() == Some(computer.as_str()))
             .flat_map(|c| c.sightings.iter())
             .find(|s| s.route == route && method_for(route) == Some(s.method))
             .map(|s| (s.endpoint.clone(), s.method));
         let (endpoint, method) = sighting?;
-        let person = self.store.person_with_conversation(&conversation).ok().flatten()?;
         let provisional = self.sessions.groups.provisional();
         let group = self.sessions.groups.by_head.get_mut(&head).expect("looked up");
         group.dialed.insert(route, now);
@@ -461,9 +454,19 @@ impl State {
         Some(provisional)
     }
 
+    /// Whether session `id` heard nothing for `limit` while a file moves on it.
+    pub(crate) fn head_quiet(&self, id: u64, limit: std::time::Duration) -> bool {
+        let now = szfriends_core::session::monotonic_now();
+        self.sessions.map.get(&id).and_then(|s| s.channel.silent_for(now)).is_some_and(|quiet| quiet >= limit)
+    }
+
     /// Whether a file moves by blocks within this session's group, and whether the peer owes us something: the
     /// liveness a fast session or lane asks of its channel (both sides ping on fast sessions, so watching is safe).
+    /// Every route at once, a link a copy runs on is both (`own_lanes.rs`).
     pub(crate) fn block_liveness(&self, id: u64) -> (bool, bool) {
+        if self.copy_link_watched(id) {
+            return (true, true);
+        }
         let head = self.head_of(id);
         let Some(session) = self.sessions.map.get(&head) else { return (false, false) };
         let sending = !session.block_senders.is_empty();
@@ -473,3 +476,6 @@ impl State {
         (sending || receiving, owed)
     }
 }
+
+#[path = "lanes_members.rs"]
+mod members;

@@ -61,6 +61,7 @@ pub struct Context {
     pub transport: TransportConfig,
     pub loopback_only: bool,
     pub direct_blocked: Option<DirectBlocked>,
+    pub quic: crate::online::QuicSide,
     pub stun_primary: Option<SocketAddr>,
     pub stun_secondary: Option<SocketAddr>,
     pub inbox: Sink,
@@ -91,6 +92,7 @@ impl Context {
             transport,
             loopback_only,
             direct_blocked: None,
+            quic: crate::online::QuicSide::default(),
             stun_primary: None,
             stun_secondary: None,
             inbox,
@@ -152,6 +154,14 @@ impl Context {
 
     pub fn nat_step(&mut self) -> i16 {
         self.classification().map_or(0, |c| c.signal_step())
+    }
+
+    /// The server-reflexive IPv4 address the classification saw from the primary STUN server, on this network.
+    pub fn mapped_ipv4(&mut self) -> Option<std::net::Ipv4Addr> {
+        match self.classification()?.primary? {
+            SocketAddr::V4(v4) => Some(*v4.ip()),
+            SocketAddr::V6(_) => None,
+        }
     }
 
     /// Once per network while the class is unknown: two Binding requests from one socket, on a thread of its own.

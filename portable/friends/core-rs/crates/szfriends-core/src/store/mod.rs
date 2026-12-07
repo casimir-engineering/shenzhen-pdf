@@ -16,6 +16,8 @@ pub mod devices;
 pub mod disk;
 mod friend_links;
 pub mod links;
+pub mod media;
+mod memo;
 mod migrate;
 mod outbox;
 mod people;
@@ -56,6 +58,7 @@ pub use links::{
     link_file_hashes, link_tombstone_hash, DownloadLinkRecord, EndReason, LinkTombstone, SourceStamp,
     DOWNLOAD_LINKS_MAX,
 };
+pub use media::{ThumbnailRecord, ThumbnailSource};
 pub use outbox::{OutboxEntry, OutboxEvent, OutboxKind, OutboxState, OUTBOX_EXPIRY_SECONDS};
 pub use people::{Direction, Item, ItemKind, Person, Relation};
 pub use receive::DURABLE_BATCH_BYTES;
@@ -189,6 +192,7 @@ impl Store {
             "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; \
              PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;",
         )?;
+        memo::forget();
         let migrations = options.migrations.clone().unwrap_or_else(|| SHIPPED.to_vec());
         let code_version = migrations.iter().map(|m| m.version).max().unwrap_or(0);
         let (_, min_reader) = migrate::read_versions(&conn)?;
@@ -250,8 +254,35 @@ impl Store {
         };
         match recorded {
             Some(key) => Ok(StoreIdentity::Recorded(key)),
-            None => Err(StoreError::IdentityMismatch),
+            // The Objective-C Mac helper's store records no identity (ADR 0028 stage 1d): the key store's is taken
+            // and recorded once the store opens. Its history is counted read-write, as above, creating nothing.
+            None => {
+                let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let conn =
+                    Connection::open_with_flags(&path, flags).map_err(|e| StoreError::OpenFailed(e.to_string()))?;
+                Ok(StoreIdentity::Unrecorded { holds_history: Self::holds_history(&conn)? })
+            }
         }
+    }
+
+    /// Whether a store has people (friends and requests), messages or this person's other devices in it.
+    fn holds_history(conn: &Connection) -> Result<bool> {
+        for table in ["friends", "messages", "device_chains"] {
+            let exists: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                continue;
+            }
+            let rows: i64 =
+                conn.query_row(&format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT 1)"), [], |r| r.get(0))?;
+            if rows > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn read_identity(conn: &Connection) -> Result<Option<[u8; 32]>> {
@@ -310,7 +341,10 @@ impl Store {
     /// `BEGIN IMMEDIATE` ... `COMMIT`; an error from `body` rolls everything back. Inside a batch, a savepoint: an
     /// error rolls back this write only, and the batch's commit makes it durable.
     pub(crate) fn write<T>(&mut self, body: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        // Whatever this writes, commits or undoes, reads kept before it are read again (`memo.rs`).
+        memo::forget();
         if self.batch.is_some() {
+            self.batch_transaction()?;
             self.conn.execute_batch("SAVEPOINT store_write")?;
             return match body(&self.conn) {
                 Ok(value) => {
@@ -319,14 +353,22 @@ impl Store {
                 }
                 Err(error) => {
                     let _ = self.conn.execute_batch("ROLLBACK TO store_write; RELEASE store_write");
+                    memo::forget();
                     Err(error)
                 }
             };
         }
         let transaction = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = body(&transaction)?;
-        transaction.commit()?;
-        Ok(value)
+        let value = body(&transaction);
+        let value = value.and_then(|value| Ok(transaction.commit().map(|()| value)?));
+        memo::forget();
+        value
+    }
+
+    /// A number that changes whenever anything in the store may have: work whose inputs are all here can be skipped
+    /// while it stays the same.
+    pub fn version(&self) -> u64 {
+        memo::version(&self.conn)
     }
 }
 

@@ -44,6 +44,22 @@ pub const CAPABILITY_DIRECT_WIFI_ALLOWED: u32 = 1 << 6;
 /// MTU as it dials Bluetooth (full-size packets), so a Mac that knows it from an earlier session leaves the dial to it
 /// (`SZFriendsNearbyService+PhoneDials.m`); to a phone without it, the Mac dials at once.
 pub const CAPABILITY_PROTOCOL_2: u32 = 1 << 8;
+/// Bit 9: piece asks in pulls (ADR 0018 § 9.6): this helper serves a frame-29 WANT, and a HAVE's Pieces, naming a copy
+/// it serves on that session or lane by blocks (Get again, a copy for another of the person's devices): it sends
+/// exactly the pieces asked, and drops pieces a HAVE names. A pull asks a holder that sets it for 256 KiB slices; one
+/// without it is asked for whole blocks (WANT BLOCKS) as before. Set with fast transfers.
+pub const CAPABILITY_PIECE_ASKS: u32 = 1 << 9;
+/// Bit 10: Friends protocol 3 (ADR 0028 § 4): this side takes QUIC (ALPN `szf/1`) on the UDP port its DNS-SD entry
+/// advertises (`q=`), and on a direct Wi-Fi lane on the same port number as its TCP listener. A peer is dialled over
+/// QUIC only after it said so (this bit, or `q=` in its entry); a helper without it (protocol 1 or 2) is dialled over
+/// TCP exactly as before, and ignores the bit as unknown.
+pub const CAPABILITY_PROTOCOL_3: u32 = 1 << 10;
+/// Bit 11: every route at once (the owner's rule): this side keeps every working session with a device open beside the
+/// one carrying the conversation, as a member of its lane group, instead of racing it by route rank; when the carrying
+/// session ends, the group's first live member by index carries on (`session::lanes`). Only where both set it on a
+/// fast session; a helper without it races a second session as before (ADR 0001 § Session race), and this side then
+/// races it the same way. Set with fast transfers.
+pub const CAPABILITY_ALL_ROUTES: u32 = 1 << 11;
 
 /// Every Noise message, handshake or transport, including the 16-byte tag.
 pub const NOISE_MESSAGE_MAX: usize = 65_535;
@@ -83,9 +99,16 @@ pub const SESSION_MAX_AGE_SECONDS: u64 = 86_400;
 pub const HANDSHAKE_TIMEOUT_SECONDS: u64 = 10;
 /// While a transfer runs (ADR 0018 § 7): PING after this long without sending anything, so the peer always hears us.
 pub const KEEPALIVE_MILLISECONDS: u64 = 1_000;
+/// The same once nothing has moved either way for this long and nothing is owed (an offer waiting for its answer, a
+/// file sent whole): a peer watches for silence only while something is owed, and then this side pings every second.
+pub const KEEPALIVE_IDLE_MILLISECONDS: u64 = 4_000;
 /// While a transfer runs: a session that heard nothing this long is closed locally and redialed (Bluetooth: longer).
 pub const SILENCE_MILLISECONDS: u64 = 8_000;
 pub const SILENCE_BLUETOOTH_MILLISECONDS: u64 = 12_000;
+/// The same on a fast session over the LAN or direct Wi-Fi, where both sides PING every second and parts or HAVEs flow
+/// all the time: three silent seconds there mean the route is gone (a phone that left the Wi-Fi), and the transfer
+/// moves to the next route (ADR 0027 rule 5) instead of waiting eight.
+pub const SILENCE_FAST_MILLISECONDS: u64 = 3_000;
 /// Every refusal before the responder's first reply closes exactly this long after the deciding bytes arrived.
 pub const REFUSAL_DELAY_MILLISECONDS: u64 = 1_500;
 /// How long a responder remembers message 1's ephemeral key against replay.

@@ -4,9 +4,10 @@
 //! one carries a conversation is `nearby/links.rs`; what each frame does is `nearby/inbound.rs` and `transfers.rs`.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use szfriends_core::session::{monotonic_now, transfer_liveness, ChunkReceiver, Event, SecureChannel};
+use szfriends_core::store::sync_records::Picture as StoredPicture;
 use szfriends_core::store::{
     unix_now, Direction, Item, ItemKind, OutboxEntry, OutboxEvent, OutboxKind, Person, Relation,
 };
@@ -33,6 +34,8 @@ pub struct Session {
     /// Outbox entries written on this session and not yet acknowledged.
     pub in_flight: HashSet<String>,
     pub profile_sent: bool,
+    /// Our previews sent on this session whose ACK has not come (thumbnails.rs): their ACKs share the offer's id.
+    pub thumbnails_sent: HashSet<String>,
     finished: bool,
     pub meta: LinkMeta,
 }
@@ -52,8 +55,17 @@ impl Sessions {
     /// What a new link `id` for `conversation` meets: nothing (adopt it), a live link with another device of the same
     /// person (both stay, neither supersedes the other: ADR 0016), or one with the same device (settle the race).
     pub fn rival(&self, conversation: &str, id: u64) -> Rival {
-        let Some(current) = self.live_for(conversation).filter(|c| *c != id) else { return Rival::None };
         let remote = |id: u64| self.map.get(&id).and_then(|s| s.channel.remote_identity().copied());
+        // The same device first, whether its session carries the conversation or stands by beside another of the
+        // person's: a second session with a phone that stands by was compared with the Mac's, so both stayed, the
+        // phone's lanes found neither and a dead one went on receiving (2026-12-05).
+        if let Some(device) = remote(id) {
+            let same = self.open_for(conversation).into_iter().filter(|o| *o != id && remote(*o) == Some(device));
+            if let Some(same) = same.min_by_key(|o| !self.map[o].meta.adopted) {
+                return Rival::Same(same);
+            }
+        }
+        let Some(current) = self.live_for(conversation).filter(|c| *c != id) else { return Rival::None };
         match (remote(id), remote(current)) {
             (Some(new), Some(old)) if new != old => Rival::OtherDevice,
             _ => Rival::Same(current),
@@ -77,7 +89,11 @@ impl Sessions {
     /// there. The one carrying the conversation when that device is not known; none while that device has no session.
     pub fn for_transfer(&self, conversation_id: &str, transfer_id: &str) -> Option<u64> {
         let Some(device) = self.offer_devices.get(transfer_id) else { return self.live_for(conversation_id) };
-        self.open_for(conversation_id).into_iter().find(|id| self.map[id].channel.remote_identity() == Some(device))
+        let with_device = self
+            .open_for(conversation_id)
+            .into_iter()
+            .filter(|id| self.map[id].channel.remote_identity() == Some(device));
+        with_device.min_by_key(|id| !self.map[id].meta.adopted)
     }
 
     /// Every open session with the person: the one carrying the conversation and those standing by with their other
@@ -132,10 +148,12 @@ pub fn is_request_answer(entry: &OutboxEntry) -> bool {
     payload.get("transfer_id").is_none() && matches!(payload["frame"].as_str(), Some("accept" | "decline" | "cancel"))
 }
 
-/// A quarter of a Bluetooth link's in-flight budget: 8 KiB handed to the link and not yet written, so a message
-/// queued now waits behind at most one 4 KiB part there (`lanes.rs`; a second, with its framing, does not fit) and
-/// what the link's pace lets the stack hold (`radio_pace.rs`), a tenth of a second or so at 90 KB/s.
-const BLUETOOTH_WRITE_SIZE: usize = 2 * 1024;
+/// A quarter of a Bluetooth link's in-flight budget: 16 KiB handed to the link and not yet written, so a message
+/// queued now waits behind at most three 4 KiB parts there (`lanes.rs`) and what the link's pace lets the stack hold
+/// (`radio_pace.rs`), a fifth of a second or so at 90 KB/s. With 8 KiB (one part) every part waited for the last
+/// one's write to come back through the phone's platform call and the service's pass, some 60 ms: the link
+/// carried 65–75 KB/s of a radio's 90 (2026-12-04).
+const BLUETOOTH_WRITE_SIZE: usize = 4 * 1024;
 /// One write on a LAN or direct Wi-Fi link until its rate is measured; four of them are its in-flight budget (256 KiB),
 /// which then holds a tenth of a second of the link's writes, 256 KiB to 1 MiB (`write_rate.rs`).
 const FAST_WRITE_SIZE: usize = 64 * 1024;
@@ -157,8 +175,8 @@ impl State {
     ) -> Option<u64> {
         let mut channel = channel;
         let capabilities = self.session_capabilities | self.direct_wifi_capability();
-        // Bluetooth keeps 8 KiB in the link's hands, paced to the radio there, so a HAVE or an ask queued now waits
-        // behind a tenth of a second of file data, not the seconds an Android phone's stack would hold. A LAN or
+        // Bluetooth keeps 16 KiB in the link's hands, paced to the radio there, so a HAVE or an ask queued now waits
+        // behind a fifth of a second of file data, not the seconds an Android phone's stack would hold. A LAN or
         // direct Wi-Fi link keeps a tenth of a second of its measured rate, 256 KiB to 1 MiB (1 MiB is 45 ms at
         // 24 MB/s: a phone's kernel buffer holds only some 10 ms of its Wi-Fi, and with 256 KiB the link went idle
         // whenever the service's thread was late for one pass; at 1 MB/s it kept a message a second behind).
@@ -184,10 +202,16 @@ impl State {
         let emulated = (emulated.rate.is_some() || emulated.silence.is_some()).then_some(emulated);
         let mut meta = meta;
         meta.tcp_fd = stream.tcp_fd();
+        meta.transport = stream.transport();
+        meta.iroh_peer = stream.iroh_peer();
+        meta.iroh_path = stream.path_watch();
+        meta.iroh_paths = stream.paths_watch();
+        meta.iroh_rx = stream.rx_watch();
         let bluetooth = route == szfriends_core::wire::RouteMethod::Bluetooth;
         let fast =
             matches!(route, szfriends_core::wire::RouteMethod::Lan | szfriends_core::wire::RouteMethod::PeerToPeerWifi);
-        let link = match Link::start(id, stream, self.input.clone(), Input::Link, emulated, (bluetooth, fast)) {
+        let link = match Link::start(id, stream, (self.input.clone(), Input::Link), emulated, (bluetooth, fast), route)
+        {
             Ok(link) => link,
             Err(error) => {
                 log!("session link: {error}");
@@ -206,6 +230,7 @@ impl State {
             expecting: HashMap::new(),
             in_flight: HashSet::new(),
             profile_sent: false,
+            thumbnails_sent: HashSet::new(),
             finished: false,
             meta,
         };
@@ -253,6 +278,30 @@ impl State {
             self.reconsider_pulls();
         }
         self.own_lanes_pass();
+        self.routes_pass();
+    }
+
+    /// While a session watches for silence: when something else of its peer last delivered, so that the silence
+    /// limit never ends it while anything of theirs still does (owner's design, 2026-12-07): another path of its iroh
+    /// connection (the datagrams it received moved), or another live session or lane of the same peer.
+    fn delivered_elsewhere(&mut self, id: u64, now: std::time::Duration) -> Option<std::time::Duration> {
+        let s = self.sessions.map.get_mut(&id)?;
+        s.channel.silent_for(now)?;
+        let mut at = None;
+        if let Some(rx) = s.meta.iroh_rx.as_ref() {
+            let received = (rx.0)();
+            if s.meta.iroh_rx_seen.is_some_and(|seen| received > seen) {
+                at = Some(now);
+            }
+            s.meta.iroh_rx_seen = Some(received);
+        }
+        let peer = s.channel.remote_identity().copied()?;
+        for (other, o) in &self.sessions.map {
+            if *other != id && o.channel.is_established() && o.channel.remote_identity() == Some(&peer) {
+                at = at.max(Some(o.channel.last_heard()));
+            }
+        }
+        at
     }
 
     pub(super) fn service(&mut self, id: u64) {
@@ -267,6 +316,11 @@ impl State {
             let pulled = self.pull_awaits(id);
             let s = self.sessions.map.get_mut(&id).expect("looked up");
             s.channel.set_liveness(keepalive || blocks, watch || owed || pulled, now);
+            if let Some(at) = self.delivered_elsewhere(id, now) {
+                let s = self.sessions.map.get_mut(&id).expect("looked up");
+                s.channel.heard_elsewhere(at);
+            }
+            let s = self.sessions.map.get_mut(&id).expect("looked up");
             s.channel.handle_timeout(now);
         }
         while let Some(s) = self.sessions.map.get_mut(&id) {
@@ -275,7 +329,7 @@ impl State {
             }
             let Some(event) = s.channel.poll_event() else { break };
             if let Event::Frame(frame) = &event {
-                super::meter::count(&self.meter, frame, s.meta.race_route(&s.channel));
+                super::meter::count(&self.meter, frame, s.meta.race_route(&s.channel), id, false);
                 // The pieces a HAVE names crossed this session's link: a Bluetooth link paces itself by them.
                 s.link.acknowledged(super::radio_pace::have_bytes(frame));
             }
@@ -289,6 +343,9 @@ impl State {
                 Event::Frame(frame) => {
                     // On a lane, a copy's frames (asked, answered or served there) are the lane's (own_lanes.rs).
                     let head = self.head_of(id);
+                    if head != id && frame.frame_type == szfriends_core::wire::FrameType::Profile {
+                        self.member_profile(head, id); // the peer adopted this member (lanes.rs)
+                    }
                     if head == id || !self.copy_lane_frame(head, id, &frame) {
                         self.frame(head, frame);
                     }
@@ -398,7 +455,39 @@ impl State {
         if !profile.friends_id.is_empty() && profile.friends_id.len() <= 64 {
             frame = frame.with(tag::FRIENDS_ID, profile.friends_id.into_bytes());
         }
+        // The picture: an animal by set and index, or our own photo, which the pipeline made small enough for one
+        // frame when it was chosen; anything larger on disk is not ours to send (`profileFields`).
+        let picture = self.own_picture();
+        let animal = |v: i64| u16::try_from(v).ok().map(u16::to_be_bytes);
+        match picture.kind {
+            StoredPicture::ANIMAL => {
+                if let (Some(set), Some(index)) = (animal(picture.set), animal(picture.index)) {
+                    frame = frame.with(tag::PICTURE_SET, set).with(tag::PICTURE_INDEX, index);
+                }
+            }
+            StoredPicture::IMAGE => {
+                let jpeg = picture.path.as_deref().and_then(|p| std::fs::read(p).ok());
+                if let Some(jpeg) =
+                    jpeg.filter(|j| !j.is_empty() && j.len() <= szfriends_core::wire::consts::FRAME_PICTURE_MAX)
+                {
+                    frame = frame.with(tag::DATA, jpeg);
+                }
+            }
+            _ => {}
+        }
         frame.fields
+    }
+
+    /// Our name or picture changed: every live session with a friend or a request hears it again (`profileChanged`).
+    pub fn profile_changed(&mut self) {
+        let ids: Vec<u64> = self.sessions.map.keys().copied().collect();
+        for id in ids {
+            if let Some(session) = self.sessions.map.get_mut(&id) {
+                session.profile_sent = false;
+            }
+            self.send_profile(id);
+        }
+        self.changed();
     }
 
     /// Our name to friends and requests in either direction, once per session; removed and blocked people never.
@@ -419,55 +508,6 @@ impl State {
         if self.send_on(id, &frame) {
             if let Some(s) = self.sessions.map.get_mut(&id) {
                 s.profile_sent = true;
-            }
-        }
-    }
-
-    /// Everything the outbox holds for this session's person that may go to them now.
-    /// The next time the service should look at its sessions.
-    pub fn next_wakeup(&self) -> Duration {
-        let now = monotonic_now();
-        let timers = self.sessions.map.values().filter_map(|s| s.channel.poll_timeout()).chain(self.pull_due()).min();
-        let flush = self
-            .sessions
-            .map
-            .values()
-            .filter_map(|s| s.flush_due)
-            .chain(self.store.block_flush_due())
-            .chain(self.finishing_due())
-            .min();
-        let mut wait = timers.map_or(Duration::from_millis(250), |at| at.saturating_sub(now));
-        if let Some(at) = flush {
-            wait = wait.min(at.saturating_duration_since(Instant::now()));
-        }
-        let devices = [self.devices.capture_at, self.devices.code_deadline.map(|(_, at)| at), self.devices.refresh_at];
-        if let Some(at) = devices.into_iter().flatten().min_by(f64::total_cmp) {
-            wait = wait.min(Duration::from_secs_f64((at - unix_now()).max(0.0)));
-        }
-        if let Some(at) = self.nearby_wakeup() {
-            wait = wait.min(Duration::from_secs_f64((at - unix_now()).max(0.0)));
-        }
-        wait
-    }
-
-    /// Periodic work: nearby's timers, friends online could reach, and what waited too long in the outbox.
-    pub fn tick(&mut self) {
-        self.nearby_tick();
-        self.boost_tick();
-        self.direct_wifi_tick();
-        self.lane_health_tick();
-        self.reconsider_pulls();
-        self.serving_tick();
-        self.join_tick(unix_now());
-        self.sync_tick(unix_now());
-        self.reach_online();
-        #[cfg(feature = "online")]
-        self.sweep_links();
-        #[cfg(feature = "online")]
-        self.offer_join_online();
-        if let Ok(expired) = self.store.expire_outbox(unix_now()) {
-            if !expired.is_empty() {
-                self.changed();
             }
         }
     }

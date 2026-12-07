@@ -78,6 +78,27 @@ pub enum RouteMethod {
     Relay,
 }
 
+/// Whether a carried Internet or relay route goes through a VPN (ADR 0027 rule 7): the planner's own type.
+pub use crate::routes::RouteVpn;
+
+/// The routes that moved file bytes with a person or device in the last moments (the helper's route meter, PROTOCOL.md
+/// § Shared objects, Route, moving), and which way: only these icons are drawn in their routes' colours.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteMoving {
+    pub methods: Vec<RouteMethod>,
+    pub sending: bool,
+    pub receiving: bool,
+}
+
+/// One link up now with a person or device (PROTOCOL.md § Shared objects, Route, live_routes): the carrying session's,
+/// a lane beside it, or a session standing by with another of their devices; never a dial still running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveRoute {
+    pub method: RouteMethod,
+    /// File bytes or their acknowledgements crossed it in the last 2 s (`transfer::meter::CARRYING_SECONDS`).
+    pub carrying: bool,
+}
+
 /// `SZFriendsAdapterState`: one discovery method's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AdapterState {
@@ -173,6 +194,8 @@ pub struct PersonFacts {
     pub unread_count: i64,
     /// Incoming offers waiting for this person's answer.
     pub offers_waiting: i64,
+    /// The file of the newest offer waiting for this person's answer: what the list row names when one waits.
+    pub waiting_offer_name: Option<String>,
     pub last_interaction_at: f64,
     /// The conversation's newest item of any kind (an event too): whether it has history at all.
     pub last_preview_item_id: Option<String>,
@@ -194,6 +217,15 @@ pub struct PersonFacts {
     pub left_list: bool,
     /// The discovery methods that see this person nearby now (lan, p2p_wifi, bluetooth); empty when none do.
     pub found_methods: Vec<RouteMethod>,
+    /// The routes carrying data now (ADR 0027 rule 7), the session's first, then its lanes'; empty when none says.
+    pub carried: Vec<RouteMethod>,
+    /// Whether the carried Internet or relay route goes through a VPN; None when it does not or none is carried.
+    pub vpn: Option<RouteVpn>,
+    /// The routes moving file bytes with them now; empty while nothing moves.
+    pub moving: RouteMoving,
+    /// Every route up now with them, each once, in the route order, carrying or idle; empty when none is or the
+    /// helper does not say.
+    pub live_routes: Vec<LiveRoute>,
 }
 
 impl Default for PersonFacts {
@@ -215,6 +247,7 @@ impl Default for PersonFacts {
             key_change_pending: false,
             unread_count: 0,
             offers_waiting: 0,
+            waiting_offer_name: None,
             last_interaction_at: 0.0,
             last_preview_item_id: None,
             last_message_item_id: None,
@@ -228,6 +261,10 @@ impl Default for PersonFacts {
             link_contact: false,
             left_list: false,
             found_methods: Vec::new(),
+            carried: Vec::new(),
+            vpn: None,
+            moving: RouteMoving::default(),
+            live_routes: Vec::new(),
         }
     }
 }
@@ -312,6 +349,9 @@ pub struct ItemFacts {
     pub active_routes: Vec<RouteMethod>,
     /// Seconds left at the smoothed speed, counting down steadily; 0 when unknown.
     pub seconds_left: f64,
+    /// Sending or receiving, but nothing came or went for a few seconds (a route changing, a session starting
+    /// again): "Waiting…" where the time left goes, and no speed.
+    pub waiting: bool,
     /// How many devices it comes from at once (a copy pulled from several holders), and how many of them are the
     /// person's own computers; under 2 says nothing.
     pub holders: u32,

@@ -73,7 +73,7 @@ impl Attempt {
         Some(number)
     }
 
-    fn is_current(&self, number: u8) -> bool {
+    pub(super) fn is_current(&self, number: u8) -> bool {
         [self.direct, self.relay, self.probe].contains(&Some(number))
     }
 
@@ -97,7 +97,7 @@ impl Attempt {
         self.held.remove(&number);
     }
 
-    fn take_number(&mut self) -> Option<u8> {
+    pub(super) fn take_number(&mut self) -> Option<u8> {
         let number = self.next_number;
         self.next_number += 1;
         (number < CONNECTIONS_MAX).then_some(number as u8)
@@ -203,15 +203,9 @@ impl Attempt {
                     stream.writer.close();
                     return;
                 }
-                if let Some(slot) = self.slots.get_mut(&number) {
-                    slot.open_streams += 1;
+                if let Some((stream, route)) = self.quic_stream_ready(ctx, number, kind, stream, route) {
+                    self.deliver_stream(ctx, number, kind, stream, route);
                 }
-                self.connected = true;
-                let initiator = self.role == Role::Offerer;
-                ctx.out.push(Output::Stream { attempt: self.id, friend: self.peer(), stream, route, initiator });
-                let (now, random) = (ctx.context.now(), ctx.context.random());
-                let actions = self.order.stream_opened(kind, route, now, random);
-                self.perform(ctx, actions);
             }
             ConnEvent::RouteChanged(route) => {
                 if self.is_current(number) {
@@ -225,6 +219,26 @@ impl Attempt {
         }
     }
 
+    /// A data channel's stream carries the session from now on.
+    pub(super) fn deliver_stream(
+        &mut self,
+        ctx: &mut Ctx<'_>,
+        number: u8,
+        kind: Kind,
+        stream: crate::transport::ChannelStream,
+        route: crate::transport::Route,
+    ) {
+        if let Some(slot) = self.slots.get_mut(&number) {
+            slot.open_streams += 1;
+        }
+        self.connected = true;
+        let initiator = self.role == Role::Offerer;
+        ctx.out.push(Output::Stream { attempt: self.id, friend: self.peer(), stream, route, initiator });
+        let (now, random) = (ctx.context.now(), ctx.context.random());
+        let actions = self.order.stream_opened(kind, route, now, random);
+        self.perform(ctx, actions);
+    }
+
     /// The connection failed (or its authenticated answer did not apply): it is gone.
     pub(super) fn connection_failed(&mut self, ctx: &mut Ctx<'_>, id: u64, kind: Kind) {
         let Some(number) = self.slots.values().find(|s| s.id == id).map(|s| s.number) else { return };
@@ -233,7 +247,11 @@ impl Attempt {
             connection.close();
         }
         self.forget_current(number);
-        if current && !self.ended {
+        // The data channel that carried: iroh's connection beside it carries instead.
+        if current && !self.ended && self.order.carrier() == Some(kind) && self.quic_take_over(ctx) {
+            return;
+        }
+        if current && !self.ended && !self.quic_defers_failure(kind) {
             let (now, random) = (ctx.context.now(), ctx.context.random());
             let actions = self.order.connection_failed(kind, now, random);
             self.perform(ctx, actions);
@@ -250,6 +268,9 @@ impl Attempt {
         slot.open_streams = slot.open_streams.saturating_sub(1);
         if slot.open_streams == 0 && current {
             let kind = slot.kind;
+            if self.order.carrier() == Some(kind) && self.quic_take_over(ctx) {
+                return;
+            }
             let actions = self.order.stream_closed(kind);
             self.perform(ctx, actions);
         }
@@ -268,14 +289,24 @@ impl Attempt {
         let direct_streams = self.direct.and_then(|n| self.slots.get(&n)).map_or(0, |s| s.open_streams);
         if actions & action::CLOSE_DIRECT != 0 && direct_streams == 0 {
             self.close_slot(self.direct);
+            self.quic_close(Kind::Direct);
         }
         if actions & action::CLOSE_RELAY != 0 {
             self.close_slot(self.relay);
+            self.quic_close(Kind::Relay);
         }
+        // While iroh carries, it moves between paths itself: the order's data channels would add nothing. On the relay,
+        // a try tells the friend where this side is now and punches toward where it was (quic_try_direct).
         if !self.ended && actions & action::OPEN_DIRECT != 0 {
-            self.open_for_order(ctx, Kind::Direct);
+            if !self.quic_carries() {
+                self.open_for_order(ctx, Kind::Direct);
+                self.quic_open_direct(ctx);
+            } else {
+                self.quic_try_direct(ctx);
+            }
         }
-        if !self.ended && actions & action::OPEN_RELAY != 0 {
+        if !self.ended && actions & action::OPEN_RELAY != 0 && !self.quic_carries() {
+            self.relay_since = ctx.context.now();
             self.open_relay(ctx);
         }
         if !self.ended && actions & action::START_PREDICTION != 0 {
@@ -348,7 +379,7 @@ impl Attempt {
     pub fn next_deadline(&self) -> f64 {
         let answer = if self.answered { f64::INFINITY } else { self.answer_deadline };
         let routes = if self.connected { self.last_route_check + ROUTE_INTERVAL } else { f64::INFINITY };
-        self.order.next_deadline().min(answer).min(routes)
+        self.order.next_deadline().min(answer).min(routes).min(self.quic_deadline()).min(self.give_up_at())
     }
 
     pub fn fire_timers(&mut self, ctx: &mut Ctx<'_>) {
@@ -356,8 +387,10 @@ impl Attempt {
             return;
         }
         let now = ctx.context.now();
-        if !self.answered && !self.connected && self.answer_deadline <= now {
-            // Nobody answered: an offline friend and a refusal look the same, and both end the attempt quietly.
+        let gave_up = self.give_up_at() <= now && self.order.give_up() != 0;
+        if gave_up || (!self.answered && !self.connected && self.answer_deadline <= now) {
+            // Nobody answered (an offline friend and a refusal look the same), or no way was found in time: either
+            // ends the attempt quietly.
             self.finish(ctx);
             return;
         }
@@ -380,6 +413,7 @@ impl Attempt {
                 }
             }
         }
+        self.quic_timers(ctx);
         let random = ctx.context.random();
         let actions = self.order.fire_due_timers(now, random);
         self.perform(ctx, actions);
@@ -395,7 +429,33 @@ impl Attempt {
         self.flush(ctx);
     }
 
+    /// The route planner wants direct tried now (ADR 0027 rule 3).
+    pub fn try_direct_now(&mut self, ctx: &mut Ctx<'_>) {
+        if self.ended {
+            return;
+        }
+        let actions = self.order.try_direct_now(ctx.context.now());
+        // The answerer's order tries nothing itself; on iroh's relay it can still say where it is now.
+        if actions == 0 && self.role == Role::Answerer {
+            self.quic_try_direct(ctx);
+        }
+        self.perform(ctx, actions);
+        self.flush(ctx);
+    }
+
+    /// The route planner opens the relay now (ADR 0027 rule 5).
+    pub fn open_relay_now(&mut self, ctx: &mut Ctx<'_>) {
+        if self.ended {
+            return;
+        }
+        let (now, random) = (ctx.context.now(), ctx.context.random());
+        let actions = self.order.open_relay_now(now, random);
+        self.perform(ctx, actions);
+        self.flush(ctx);
+    }
+
     pub fn network_changed(&mut self, ctx: &mut Ctx<'_>) {
+        self.quic_network_changed(ctx);
         let now = ctx.context.now();
         let actions = self.order.network_changed(now);
         self.perform(ctx, actions);
@@ -440,6 +500,7 @@ impl Attempt {
         }
         self.ended = true;
         self.prober = None;
+        self.quic_close_all();
         let numbers: Vec<u8> = self.slots.keys().copied().collect();
         for number in numbers {
             self.close_slot(Some(number));

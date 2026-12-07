@@ -77,6 +77,8 @@ const REQUEST_BY_ID: &[FieldRule] = &[
     rule(tag::STATIC_KEY, 32, 32, REQUIRED),
     rule(tag::SIGNATURE, 64, 64, REQUIRED),
     rule(tag::INVITE_PROOF, 32, 32, 0),
+    // From a computer other than its profile's first: its chain, so the holder calls back where it listens online.
+    rule(tag::CHAIN, 3, FRAME_CHAIN_MAX, 0),
 ];
 const CODE_COMMIT: &[FieldRule] = &[rule(tag::COMMITMENT, 32, 32, REQUIRED)];
 const CODE_NONCE: &[FieldRule] = &[rule(tag::NONCE, 32, 32, REQUIRED)];
@@ -150,6 +152,9 @@ const BOOST: &[FieldRule] = &[
     rule(tag::PORT, 2, 2, 0),
 ];
 
+/// PING's one optional field: STATUS (ADR 0027 § 1), at most 512 bytes.
+const PING: &[FieldRule] = &[rule(tag::STATUS, 0, crate::status::STATUS_MAX, 0)];
+
 /// Fields of which a type needs at least one, beyond each field's own rule: WANT names blocks, pieces or both.
 pub fn requires_one_of(frame_type: FrameType) -> &'static [u8] {
     match frame_type {
@@ -175,12 +180,13 @@ pub const HANDSHAKE_PAYLOAD: &[FieldRule] = &[
     rule(tag::LANE, 16, 16, 0),
 ];
 
-/// The rules for a frame type. HELLO, RECEIVED, REKEY and PING define no fields: RECEIVED is fixed-size on purpose,
-/// so every device's reply is byte-identical (ADR 0004).
+/// The rules for a frame type. HELLO, RECEIVED and REKEY define no fields, PING only STATUS (ADR 0027): RECEIVED is
+/// fixed-size on purpose, so every device's reply is byte-identical (ADR 0004).
 pub fn for_type(frame_type: FrameType) -> &'static [FieldRule] {
     use FrameType::*;
     match frame_type {
-        Hello | Received | Rekey | Ping => &[],
+        Hello | Received | Rekey => &[],
+        Ping => PING,
         Profile => PROFILE,
         PresenceSecret => PRESENCE_SECRET,
         Request => REQUEST,

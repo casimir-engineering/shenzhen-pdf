@@ -27,11 +27,6 @@ const NOT_YET: &[&str] = &[
     "make_download_link",
     #[cfg(not(feature = "online"))]
     "revoke_link",
-    "search_messages",
-    "set_picture",
-    "accept_key_change",
-    "retry_item",
-    "dismiss_banner",
 ];
 
 struct Context<'a> {
@@ -185,8 +180,8 @@ impl State {
                 self.notify_set_focus(client, conversation_id);
                 Ok(json!({}))
             }
-            Intent::SetNotifications { enabled, preview, background } => {
-                self.notify_set_prefs(enabled, preview, background);
+            Intent::SetNotifications { enabled, preview, background, mobile_data } => {
+                self.notify_set_prefs(enabled, preview, background, mobile_data);
                 Ok(json!({}))
             }
             Intent::AllowNotifications => {
@@ -335,6 +330,10 @@ impl State {
                 }
             }
             Intent::DeclineOffer { transfer_id } => {
+                // Declined here although it reached another of our computers: this one answers for the profile.
+                if matches!(self.store.transfer(&transfer_id), Ok(None)) {
+                    let _ = self.store.adopt_synced_offer(&transfer_id);
+                }
                 let record = self.store.decline_transfer(&transfer_id).map_err(|_| IntentError::new("stale"))?;
                 self.queue_answer(
                     &record.conversation_id,
@@ -370,7 +369,8 @@ impl State {
                 if !self.set_own_name(name.as_deref().unwrap_or_default()) {
                     return refused("internal");
                 }
-                self.changed();
+                // Friends and requests connected now hear the new name at once.
+                self.profile_changed();
                 Ok(json!({}))
             }
             Intent::SetAutoAccept { conversation_id, enabled } => {
@@ -398,6 +398,13 @@ impl State {
                 self.changed();
                 Ok(json!({}))
             }
+            Intent::SearchMessages { query, conversation_id, limit } => {
+                self.search(client, &query, conversation_id.as_deref(), limit)
+            }
+            Intent::SetPicture { picture } => self.set_picture(&picture),
+            Intent::AcceptKeyChange { conversation_id } => self.accept_key_change(&conversation_id),
+            Intent::RetryItem { item_id } => self.retry_item(&item_id),
+            Intent::DismissBanner => self.dismiss_id_changed(),
             _ => refused("unavailable"),
         }
     }
@@ -416,6 +423,107 @@ impl State {
     }
 
     /// A friend messages and files may go to.
+    /// Test builds' `send <friend> <path>` (`crate::netsim::control`): offers one file as the Send button does, so a
+    /// check on a phone needs no file picker. The friend is a conversation id or identity key (hex), or a prefix of
+    /// either, or their name; it must name exactly one friend.
+    /// Test builds' commands from `crate::netsim::control`: what a person does with the app's buttons.
+    #[cfg(feature = "netsim")]
+    pub(super) fn netsim_service(&mut self, verb: &str, rest: &str) -> Result<String, String> {
+        let failed = |e: IntentError| format!("{verb}: {e:?}");
+        match verb {
+            "send" => {
+                let (who, path) = rest.split_once(char::is_whitespace).ok_or("send <friend> <path>")?;
+                let person = self.netsim_person(who, Relation::Friend)?;
+                // `random:<size>` (10MB, 500kB, or bytes): a file of random bytes made here, as a phone has no file
+                // the app may read that a script could put there; staging copies it, so it goes again at once.
+                let path = path.trim();
+                let made = match path.strip_prefix("random:") {
+                    Some(size) => Some(self.netsim_random_file(size)?),
+                    None => None,
+                };
+                let source = made.clone().unwrap_or_else(|| Path::new(path).to_path_buf());
+                let _ = self.store.begin_batch();
+                let offered = self.offer_file(&person.conversation_id, &source, None, Some(new_identifier()));
+                self.end_store_batch();
+                if let Some(made) = made {
+                    let _ = std::fs::remove_file(made);
+                }
+                let transfer = offered.map_err(failed)?;
+                self.after_send(&person.conversation_id);
+                Ok(format!("sending {transfer}"))
+            }
+            "nearby" => Ok(self
+                .nearby_people()
+                .iter()
+                .map(|p| {
+                    let name = p.name.as_deref().unwrap_or("?");
+                    let id = p.nearby_id.as_deref().or(p.conversation_id.as_deref()).unwrap_or("?");
+                    format!("{name} ({:?}, {id})", p.relation)
+                })
+                .collect::<Vec<_>>()
+                .join("; ")),
+            "request" => {
+                let who = rest.to_lowercase();
+                let found = self.nearby_people().into_iter().find(|p| {
+                    p.nearby_id.is_some()
+                        && (p.name.as_deref().is_some_and(|n| n.to_lowercase() == who)
+                            || p.friends_id.as_deref().is_some_and(|f| f.to_lowercase() == who))
+                });
+                let nearby_id = found.and_then(|p| p.nearby_id).ok_or(format!("request: nobody nearby is {rest:?}"))?;
+                self.send_request(&nearby_id).map_err(failed)?;
+                Ok(format!("asked {rest}"))
+            }
+            "accept" => {
+                let person = self.netsim_person(rest, Relation::IncomingRequest)?;
+                self.accept_request(&person.conversation_id).map_err(failed)?;
+                Ok(format!("accepted {}", person.name.as_deref().unwrap_or(rest)))
+            }
+            _ => {
+                let frame: Value = serde_json::from_str(rest).map_err(|e| format!("intent: not JSON: {e}"))?;
+                let context = Context { state: self, client: 0, capabilities: BTreeSet::new() };
+                let intent = parse(&frame, &context).map_err(failed)?;
+                self.act(0, intent).map(|answer| answer.to_string()).map_err(failed)
+            }
+        }
+    }
+
+    /// `<state dir>/netsim-<size>.bin`, `size` random bytes (`10MB`, `500kB` or a number).
+    #[cfg(feature = "netsim")]
+    fn netsim_random_file(&self, size: &str) -> Result<std::path::PathBuf, String> {
+        let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit()).unwrap_or(size.len()));
+        let bytes = number.parse::<usize>().map_err(|_| format!("send: not a size: {size:?}"))?
+            * match unit {
+                "" | "B" => 1,
+                "kB" | "KB" => 1_000,
+                "MB" => 1_000_000,
+                _ => return Err(format!("send: not a size: {size:?} (B, kB, MB)")),
+            };
+        let mut data = vec![0u8; bytes];
+        for chunk in data.chunks_mut(1 << 16) {
+            szfriends_crypto::random_bytes(chunk);
+        }
+        let path = self.store.state_dir().join(format!("netsim-{size}.bin"));
+        std::fs::write(&path, data).map_err(|e| format!("send: {e}"))?;
+        Ok(path)
+    }
+
+    /// The one person with `relation` whom `who` names: a conversation id or identity key (hex), or a prefix of
+    /// either, or their name.
+    #[cfg(feature = "netsim")]
+    fn netsim_person(&self, who: &str, relation: Relation) -> Result<szfriends_core::store::Person, String> {
+        let who = who.trim().to_lowercase();
+        let named = |p: &szfriends_core::store::Person| {
+            p.conversation_id.starts_with(&who)
+                || p.identity_key.is_some_and(|k| super::hex(&k).starts_with(&who))
+                || p.name.as_deref().is_some_and(|n| n.to_lowercase() == who)
+        };
+        let mut matches: Vec<_> = self.store.people_with_relation(relation).into_iter().filter(named).collect();
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            n => Err(format!("{n} people ({relation:?}) match {who:?}")),
+        }
+    }
+
     fn friend(&self, conversation_id: &str) -> Result<szfriends_core::store::Person, IntentError> {
         match self.store.person_with_conversation(conversation_id).ok().flatten() {
             Some(person) if person.relation == Relation::Friend => Ok(person),
@@ -438,6 +546,8 @@ impl State {
         })?;
         let entry = outbox_entry(conversation_id, OutboxKind::Offer, Some(record.transfer_id.clone()), token);
         self.store.enqueue(&entry, None).map_err(|_| IntentError::new("internal"))?;
+        // Its preview follows the offer once drawn (thumbnails.rs).
+        self.make_thumbnail(&record.transfer_id);
         Ok(record.transfer_id)
     }
 

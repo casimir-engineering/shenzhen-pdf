@@ -79,6 +79,9 @@ impl State {
                 if let Some(stop) = self.boost.boosts.get_mut(&head).and_then(|l| l.listener.take()) {
                     stop.store(true, Ordering::SeqCst);
                 }
+                if let Some(link) = self.boost.boosts.get_mut(&head).and_then(|live| live.link.take()) {
+                    crate::nearby::quic::direct_link(link, false);
+                }
                 platform.stop_hosting();
             }
             Effect::LeaveJoined => {
@@ -111,8 +114,12 @@ impl State {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         let stop = Arc::new(AtomicBool::new(false));
         spawn_listener(listener, stop.clone(), self.input.clone());
+        // The lane comes over TCP (dial_direct_lane); should an iroh connection come from the link, it counts as the
+        // direct Wi-Fi route (`nearby::quic::direct_link`).
+        crate::nearby::quic::direct_link(address, true);
         if let Some(live) = self.boost.boosts.get_mut(&head) {
             live.listener = Some(stop);
+            live.link = Some(address);
         }
         self.with_boost(head, |boost, now| boost.hosted(address, port, now));
     }
@@ -126,6 +133,7 @@ impl State {
             return;
         };
         let aes = session.channel.aes_lanes();
+
         let Some(person) = self.store.person_with_conversation(&conversation).ok().flatten() else { return };
         let provisional = self.sessions.groups.provisional();
         let Some(group) = self.sessions.groups.by_head.get_mut(&head) else { return };
@@ -160,11 +168,19 @@ impl State {
         self.nearby.dialing.insert(plan.dial_key.clone());
         self.nearby.dials.insert(dial, plan);
         let input = self.input.clone();
-        let target = SocketAddr::new(address, port);
+        // Over TCP even between protocol 3 helpers: iroh chooses one network path per peer for all its connections, so
+        // a lane over iroh could be moved off the link onto the session's own path.
+        let target = vec![SocketAddr::new(address, port)];
         std::thread::spawn(move || {
-            let stream = std::net::TcpStream::connect_timeout(&target, Duration::from_secs(5)).ok();
-            let _ = input.send(Input::Nearby(Event::Dialed { dial, stream: stream.map(Into::into) }));
+            let label = format!("direct Wi-Fi lane dial #{dial}");
+            let stream = crate::nearby::quic::connect(target, None, Duration::from_secs(5), &label);
+            let _ = input.send(Input::Nearby(Event::Dialed { dial, stream }));
         });
+    }
+
+    /// Whether this helper speaks Friends protocol 3 (QUIC beside TCP): it says so in its handshakes.
+    pub(crate) fn speaks_quic(&self) -> bool {
+        self.session_capabilities & szfriends_core::wire::consts::CAPABILITY_PROTOCOL_3 != 0
     }
 
     // ----- the way back -----

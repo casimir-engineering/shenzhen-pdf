@@ -18,7 +18,6 @@
 //! | `chain.rs` | `+Chain.m` | our chain to friends, theirs kept, a chain before a first request |
 //! | `friend_devices.rs` | `+FriendDevices.m` | finding and reaching friends' other computers |
 //! | `removed.rs` | `+Removed.m` | telling a computer we removed that it was removed |
-//! | `relayed.rs` | `+Relayed.m` | while the relay carries a session, every direct route tried each second (ADR 0020) |
 //! | `trace.rs` | | the log of dials, sessions, the race, routes tried and transfers |
 
 mod by_id;
@@ -33,11 +32,10 @@ mod join_online;
 mod links;
 mod own;
 mod people;
+mod phone_dials;
 pub mod policy;
-mod relayed;
-mod repeated;
-pub use relayed::RELAY_PROBE_SECONDS;
 mod removed;
+mod repeated;
 mod trace;
 
 use std::collections::{HashMap, HashSet};
@@ -111,6 +109,8 @@ pub struct Nearby {
     /// Staggered dials not started yet (due, plan), and dials waiting for their stream.
     pub staged: Vec<(f64, DialPlan)>,
     pub dials: HashMap<u64, DialPlan>,
+    /// Staged dials whose hold behind a more urgent Bluetooth dial the log has said (dial.rs).
+    pub held_logged: HashSet<String>,
     next_dial: u64,
     /// Conversations whose entries say Connecting, until when.
     pub connecting: HashMap<String, f64>,
@@ -121,8 +121,6 @@ pub struct Nearby {
     states: HashMap<Method, AdapterState>,
     working_since: Option<f64>,
     reconsider_at: Option<f64>,
-    /// While the relay carries a session: when direct routes are tried again next (relayed.rs, ADR 0020).
-    relay_probe_at: Option<f64>,
     expire_at: f64,
     callback_refresh_at: Option<f64>,
     pub shut_down: bool,
@@ -157,6 +155,7 @@ impl Nearby {
             by_id_senders: HashMap::new(),
             callback_broadcasts: HashMap::new(),
             staged: Vec::new(),
+            held_logged: HashSet::new(),
             dials: HashMap::new(),
             next_dial: 0,
             connecting: HashMap::new(),
@@ -166,7 +165,6 @@ impl Nearby {
             states,
             working_since: None,
             reconsider_at: None,
-            relay_probe_at: None,
             expire_at: 0.0,
             callback_refresh_at: None,
             shut_down: false,
@@ -255,6 +253,7 @@ impl State {
     /// Exit or handover: nothing more is advertised, dialed or accepted.
     pub fn stop_nearby(&mut self) {
         self.nearby.shut_down = true;
+        self.mobile_data_stop();
         for adapter in &mut self.nearby.adapters {
             adapter.stop();
         }
@@ -275,6 +274,19 @@ impl State {
             .collect();
         for index in started {
             let adapter = &mut self.nearby.adapters[index];
+            adapter.stop();
+            adapter.start();
+        }
+        self.schedule_reconsider();
+        self.changed();
+    }
+
+    /// The network moved under a phone (its platform status said so; phones get no network events): the LAN's
+    /// discovery starts again on the new network and what it saw on the old one is lost. Bluetooth does not ride
+    /// the network and keeps its links.
+    pub fn restart_lan_after_network_move(&mut self) {
+        let started = self.nearby.started.contains(&Method::Network);
+        for adapter in self.nearby.adapters.iter_mut().filter(|a| started && a.method() == Method::Network) {
             adapter.stop();
             adapter.start();
         }
@@ -317,8 +329,13 @@ impl State {
                 }
             }
             Event::Sighted(sighting) => {
+                // A device seen again as it was (Bluetooth repeats an advertisement several times a second) changes
+                // nothing anyone decides or shows: only a new or different sighting is looked at again.
+                let before = self.nearby.merger.generation();
                 self.nearby.merger.add_sighting(sighting);
-                self.candidates_changed();
+                if self.nearby.merger.generation() != before {
+                    self.candidates_changed();
+                }
             }
             Event::Lost(method, endpoint) => {
                 self.nearby.merger.remove_endpoint(&endpoint, method, unix_now());

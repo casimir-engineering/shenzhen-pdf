@@ -218,7 +218,9 @@ pub(super) fn insert_item(conn: &Connection, item: &Item) -> Result<bool> {
             .query_row("SELECT file_name FROM transfers WHERE transfer_id = ?1", [&item.transfer_id], |r| r.get(0))
             .optional()?;
     }
-    let folded = body.as_deref().map(super::search::fold);
+    // A message as a reader sees it, each mention as its "@Name" label (ADR 0007); a file's name as it is.
+    let message = item.kind == ItemKind::Message;
+    let folded = body.as_deref().map(|b| crate::presentation::search::fold_item(b, message));
     let via_assistant = item.via_assistant && item.kind != ItemKind::Event;
     conn.execute(
         "INSERT INTO messages (conversation_id, item_id, kind, direction, body, folded, transfer_id, sent_at, \
@@ -327,22 +329,28 @@ impl Store {
             "identity_pk = coalesce((SELECT identity_pk FROM friends WHERE identity_pk = ?1), (SELECT d.root_pk \
                       FROM chain_devices d JOIN device_chains c ON c.root_pk = d.root_pk WHERE d.device_pk = ?1 AND \
                       d.state = 1 AND c.own = 0))";
-        person_where(&self.conn, clause, &key.to_vec())
+        super::memo::kept(&self.conn, "person_with_identity_key", key, || {
+            person_where(&self.conn, clause, &key.to_vec())
+        })
     }
 
     pub fn person_with_conversation(&self, conversation_id: &str) -> Result<Option<Person>> {
-        person_where(&self.conn, "conversation_id = ?1", &conversation_id)
+        super::memo::kept(&self.conn, "person_with_conversation", conversation_id.as_bytes(), || {
+            person_where(&self.conn, "conversation_id = ?1", &conversation_id)
+        })
     }
 
     /// Everyone, latest interaction first.
     pub fn people_by_latest_interaction(&self) -> Result<Vec<Person>> {
-        let sql = format!(
-            "SELECT {PERSON_COLUMNS}, {PERSON_READ_COLUMNS} FROM friends ORDER BY last_interaction_at DESC, \
-             conversation_id"
-        );
-        let mut statement = self.conn.prepare(&sql)?;
-        let people = statement.query_map([], person_from_row)?.collect::<std::result::Result<_, _>>()?;
-        Ok(people)
+        super::memo::kept(&self.conn, "people_by_latest_interaction", &[], || {
+            let sql = format!(
+                "SELECT {PERSON_COLUMNS}, {PERSON_READ_COLUMNS} FROM friends ORDER BY last_interaction_at DESC, \
+                 conversation_id"
+            );
+            let mut statement = self.conn.prepare(&sql)?;
+            let people = statement.query_map([], person_from_row)?.collect::<std::result::Result<_, _>>()?;
+            Ok(people)
+        })
     }
 
     /// Records a history item (`true`) or recognises one already kept (`false`): a resent message is acknowledged

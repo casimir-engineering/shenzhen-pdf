@@ -334,7 +334,7 @@ composer on the reply already shows the sent message. Field types are in § Sche
 | `boost_transfer` | `transfer_id` | Go faster on a transfer's Wi-Fi Direct question (§ Fast transfers; client capability `transfers.boost`). `stale` once the question is gone |
 | `skip_boost` | `transfer_id` | Not now on that question: it goes, and is never asked again for that transfer. `stale` once the question is gone |
 | `set_focus` | `conversation_id` | The conversation this client's focused window shows, or `null`; no notification for it (§ Notifications) |
-| `set_notifications` | `enabled?`, `preview?`, `background?` | This device's notification switches (§ Notifications) |
+| `set_notifications` | `enabled?`, `preview?`, `background?`, `mobile_data?` | This device's notification switches (§ Notifications) |
 | `allow_notifications` | — | Ask the system for permission to show notifications (macOS, iOS, Android) |
 | `test_notification_response` | `key`, `action`, `text?` | Test homes only: a click (`open`) or a reply on a notification the sink recorded |
 | `block` | `conversation_id` | Block: they cannot reconnect, send requests or offer files; turns off automatic acceptance |
@@ -648,8 +648,10 @@ The Nearby tab: the visibility action, then people as each method reports them.
   route icon per method (the same icons as `route`, § Shared objects) and the label on the row. It is `null` when
   no method sees the person, and the row's `accessibility_label` then ends without it; otherwise it ends "Found over
   Local network and Bluetooth". A friend's `list` row carries the same `found` while they are nearby, and `null`
-  otherwise, as every other row does; there views draw the icons alone before the subtitle, with `label` as their
-  tooltip, so the latest message keeps the line. Without `nearby.found` neither carries the key.
+  otherwise, as every other row does; there views draw the icons under the time with the route's icon (each method
+  the route's icon does not already show; while the route is `offline` or `connecting`, the found icons in place of
+  the route's), with the route's `label` and this `label` as their tooltip, so the latest message keeps its line.
+  Without `nearby.found` neither carries the key.
 
 ### `conversation`
 
@@ -854,6 +856,46 @@ The new computer's side of joining a person's existing profile, with the helper 
   `internet`, a server for `relay`), by `kind` when `method` is `null` or unknown to them (`local` the waves, `online`
   the globe), the globe in the offline colour for `connecting`, a hollow dot crossed out for `offline` and nothing for
   `none` or a kind they do not know, with `label` as its tooltip; both views draw the same shapes.
+- **Route, carried and VPN** ([ADR 0027](docs/adr/0027-route-planner.md) § 4). Optional keys that older
+  views ignore, sent only on a live route (`local` or `online`):
+  - `carried`: the methods the session and its lanes are up on now (the route planner's, rule 7), the session's
+    first, then its lanes' (§ Fast transfers, Lanes), each once (`["internet", "bluetooth"]`), and any method in
+    `moving` after them; absent or empty when nothing says. Views draw one icon per method, in that order, on the
+    right of a friend's row, of the You row and of a row of Your computers, then the found methods (§ Views, `nearby`)
+    not already shown, as before; in the conversation header (a friend's and You's) they stand after `subtitle`, on
+    its right. Without `carried`, views draw the route's one icon, in the header also after `subtitle`.
+  - `moving`: the methods that moved file bytes (PART and CHUNK data, either way) with the person or device in the
+    last 1.5 s, as the helper's route meter counts them (`service/transfer/SZFriendsRouteMeter.m`,
+    `szfriends-core/src/transfer/meter.rs`), in the order `lan`, `p2p_wifi`, `internet`, `bluetooth`, `relay`;
+    absent while nothing moves. **One rule on every view: an icon is drawn in its route's colour (the colours of
+    § Fast transfers, Progress by route: the network green, direct Wi-Fi teal, Internet purple, Bluetooth amber, the
+    relay blue) only while its method is in `moving`; every other route icon (connected, seen nearby, found) is drawn
+    in the secondary text colour, and a route that is not up in the offline colour.** Connected is not moving: with
+    no transfer every icon is grey. Helpers republish when the set changes, so an icon turns grey within 2 s of the
+    last bytes.
+  - `moving_label`: with `moving`, what moves in words, the icons' tooltip then instead of `label`: "Sending over
+    Bluetooth", "Receiving on your network and over Bluetooth", "Sending and receiving over the Internet"; the You
+    route names each computer ("Mac mini · Sending over Bluetooth", one per line). Rows and headers read it aloud after
+    the route's words ("nearby, over Bluetooth, sending over Bluetooth").
+  - `vpn`: `null`, or `{"ours": bool, "theirs": bool}` when an Internet or relay route in `carried` goes through this
+    device's VPN (`ours`) or the other side's (`theirs`). Views draw a small filled shield at the lower right of that
+    route's icon, knocked out of the icon so it reads over the globe, in the icon's colour (grey unless that route is
+    `moving`), when either is true; the route's `label`, which
+    is the icon's tooltip and is read aloud with the row and header, already says it: "Online, direct, through your
+    VPN", "Online, direct, through Mei’s VPN", "Online, direct, through your VPN and Mei’s", "Online, through the
+    Friends relay and your VPN"; and with lanes or ways nearby too, "Online, direct, through your VPN, and nearby over
+    Bluetooth". The person's own computers and phones say "this computer’s VPN" (a phone, "this device’s VPN") and
+    "its VPN", the row naming the device: "Online, direct, through its VPN".
+  - `live_routes`: every route a link is up on now with the person or device, each once, in the route order (`lan`,
+    `p2p_wifi`, `internet`, `bluetooth`, `relay`): the session carrying it, the lanes beside it, and the sessions
+    standing by with the person's other devices and their lanes (the You route: with any of the person's computers).
+    Each is `{"method": …, "state": "carrying"|"idle"}`, `carrying` while file bytes or their acknowledgements
+    (PART, CHUNK, HAVE, PROGRESS, either way) crossed it in the last 2 s. A dial still running, a lane being opened
+    and a session not yet established are never listed, so attempts change nothing drawn. Views that read it draw
+    one icon per entry, in that order, where `carried`'s icons stood, in the route's colour while `carrying` and in
+    the secondary text colour while `idle`, with no animation; the VPN shield as for `carried`. Views that do not
+    read it go on drawing `carried` and `moving`, which stay as they were. The route's `label` names these ways too
+    ("Nearby, on your network and over Bluetooth, and online, direct").
 - **Route order.** Helpers dial and keep routes in one order: `lan`, `p2p_wifi`, `internet`, `bluetooth`, `relay`.
   Direct Wi-Fi (`p2p_wifi`, and the Wi-Fi Direct boost of § Fast transfers) follows the owner's rule
   ([ADR 0022](docs/adr/0022-direct-wifi-only-off-wifi.md)): only when **neither** device is on a Wi-Fi network, or the
@@ -1096,7 +1138,12 @@ ID travel between Macs that are nearby and, once the helper reaches friends onli
 (`SZFriendsOnlineDriver.h`, Add by ID online: Noise NN carries REQUEST_BY_ID and RECEIVED, and no peer connection
 exists until the holder's IK callback, which presents the request's token; a request from a mention or a friend link
 admits only the key it carries, so that key's acceptance makes a friend at once, with no host attestation needed, while
-any other Add by ID's acceptance without one becomes a request the person accepts). Reset revokes the standing invite
+any other Add by ID's acceptance without one becomes a request the person accepts). A request from a computer other
+than its profile's first also carries that profile's chain (session field 33, CHAIN, when it fits the host's
+4,096-byte setup payload): every computer of a profile listens online under the profile's first key, so the holder,
+once the chain authorizes the computer that signed with the static key the request presents, files the person under the
+chain's root and calls that computer back there; without it the callback went to a key nobody listens under. Older
+helpers ignore the field. Reset revokes the standing invite
 and makes a new one; one-time invites (30 days, used once) exist in the store, with no intent yet.
 
 **The pages** (the host-pages area: `server/friends/src/pages/`, served by the Friends host at `/f` and `/d`). `/f`
@@ -1215,7 +1262,7 @@ this computer shows."), and `friends_id` is that ID, ASCII, for a view that offe
 | `detail` | string | The line under the name: `system` and `last_connected` joined, "macOS 15.7 · Now" |
 | `this_computer` | bool | The row of the computer showing it |
 | `state` | enum | `connected` (this computer, or a session with it is live), `not_connected`, `never_connected`; views may draw a dot by it |
-| `route` | route, optional | How another computer is connected now (§ Shared objects, Route): the live session's route, as a friend's conversation header shows it ("Nearby, on your network"), so views draw its icon and `label` with the row; kind `none` on this computer's row and on one not connected. Older helpers send none |
+| `route` | route, optional | How another computer is connected now (§ Shared objects, Route): the live session's route, as a friend's conversation header shows it ("Nearby, on your network"), so views draw its icon and `label` with the row; kind `none` on this computer's row and on one not connected. Older helpers send none. It carries `carried` and `vpn` as a friend's does (§ Shared objects, Route, carried and VPN), drawn on the row's right |
 | `accessibility_label` | string | The row read aloud: "Raph’s Mac mini, macOS 15.7, connected now" |
 | `rename` | object or null | This computer's row only: a field (`label` "Rename", `placeholder`, `button_label`, `max_bytes` 64) that sends `rename_device` |
 | `remove` | action or null | `revoke_device` with its `device_id` and `confirm`; null on this computer's row, which leaves the profile only through Reset Friends |
@@ -1253,13 +1300,14 @@ other row `person`), the person's own avatar, title "You", the last item as its 
 files" while it is empty, a `route`, and `drop_label` "Send to all your computers". The row shows while the
 profile has two or more computers, or once You holds anything. Its `route` is the worst route among the person's other
 computers connected now, in the route order (§ Shared objects, Route order: a computer through the relay makes it the
-relay, then Bluetooth, Internet, direct Wi-Fi, the network), drawn like a friend's; its `label`, the tooltip, names
+relay, then Bluetooth, Internet, direct Wi-Fi, the network), drawn like a friend's, with that computer's `carried` and `vpn`; its `label`, the tooltip, names
 each connected computer and its route, one per line in Your computers' order ("Raph’s Mac mini · Nearby, on your
 network", "Raph’s iPhone · Online, through the Friends relay"), and `accessibility_label` ends with the same read
 aloud. While none is connected the route is kind `offline`, the crossed-out icon, and its `label` says why: "No other
 computers yet" while the profile has only this computer, otherwise "Your other computers aren’t connected right now"
 (Your computers says when each last connected); `accessibility_label` ends with the same. Its conversation has header "You" with subtitle "On all
-your computers" and `details_available` false, no `request`, and a composer whose placeholder is "Message yourself" and
+your computers", the list row's `route` (drawn after the subtitle; its `accessibility_label` "You, on all your
+computers" ends with the route read aloud, as the row's does) and `details_available` false, no `request`, and a composer whose placeholder is "Message yourself" and
 whose `note` is null unless something here has not reached every computer yet: "What you send here reaches your other
 computers when ShenzhenPDF, Shenzhen Files or Shenzhen 3D is open on them." `send_message` and `send_files` to `you`
 work as to a friend. A message's `status` is `queued` "Waiting for your other computers" until every computer has it,
@@ -1550,8 +1598,11 @@ POST_NOTIFICATIONS in the same request as Bluetooth. Windows and Linux need no p
 **Settings.** `settings.notifications`: `enabled` (Show notifications) and `preview` (Show message text) switches,
 sent back with `set_notifications`; `note` and `action` for the permission (`allow_notifications` Allow, or
 `open_settings` with `settings_target` `notifications`); on Android `background` ("Stay reachable in the
-background", clients that declare `background.reachable`) with its battery note. All of it belongs to this device and
-never syncs.
+background", clients that declare `background.reachable`) with its battery note, and on Android phones
+`mobile_data` ("Use mobile data", on by default): on, Friends carries over mobile data beside Wi-Fi too (one more lane
+of a friend's group, over the phone's cellular network, direct only); off, nothing of Friends goes over mobile data,
+and while it is the phone's only network the Internet and relay routes are blocked (`mobile_data_off`). All of it
+belongs to this device and never syncs.
 
 **Tests.** A helper in a test home (`SZFRIENDS_STATE_DIR`) never touches the system's notification service: it
 appends each request, withdrawal, ask and routed click as JSON lines to `<state dir>/notifications.jsonl`, reads its
@@ -1567,9 +1618,13 @@ change for what follows: it adds no intent, view, field or capability, only thes
 by route adds fields to `progress` and a client capability; the Wi-Fi Direct boost (last item) adds two intents and a
 client capability.
 
-- **Progress.** A transfer's `progress` counts the blocks that arrived and were checked, so it only ever goes up, and
-  it keeps its value through a route change, sleep or a restart of either computer: a transfer that stops and starts
-  again carries on from where it was, and after a route change only what was on the way is sent again. Blocks may arrive out of order; `progress` is still a fraction of the file.
+- **Progress.** A transfer's `progress` counts the bytes as they arrive, on both sides: the receiver the bytes it has,
+  the sender those the receiver acknowledged (HAVE, pieces included), so a slow route moves the bar from the first
+  second rather than once per checked block. Blocks are still checked whole; one that fails its check takes its bytes
+  back, the only time `progress` goes down. Checked blocks keep their value through a route change, sleep or a restart
+  of either computer: a transfer that stops and starts again carries on from where it was (less the bytes of blocks
+  not yet checked when a computer restarted), and after a route change only what was on the way is sent again. Blocks
+  may arrive out of order; `progress` is still a fraction of the file.
 - **Several routes.** `route_note` keeps its rule (only when the file moves slowly enough that the time left helps
   the person decide) and names the routes that carry the file. When Bluetooth helps a slow network, "Over your network
   and Bluetooth, about 2 min" (catalog `estimate.network_and_bluetooth`, through `estimate.with_time`). When Bluetooth
@@ -1617,7 +1672,9 @@ client capability.
   crossing on a one-lane route are both admitted, and the group ends with the sync session. Each lane is a holder of
   its own in the pull. WANT BLOCKS asked on a lane is served on it, and its BLOCKS FOLLOW or NONE, HASHES, PARTs and
   HAVEs stay on that lane; every other frame is handled as on the session. The side that dialled closes the lane after
-  30 s unused. Progress by route shows the lane's route as any other (`routes`, `segments`).
+  30 s unused. Progress by route shows the lane's route as any other (`routes`, `segments`). A pull hands out 256 KiB
+  slices (ADR 0018 § 9.6): a holder whose handshake sets capability bit 9 is asked for a slice's pieces (WANT with
+  Pieces) and told in a HAVE's Pieces what it need not send; one without bit 9 is asked for whole blocks as before.
 - **Wi-Fi Direct boost** ([ADR 0019](docs/adr/0019-wifi-direct-boost.md), under the rule of
   [ADR 0022](docs/adr/0022-direct-wifi-only-off-wifi.md)). When the two devices met only over Bluetooth, are not on the
   same network, each is on no Wi-Fi network or is a phone on mobile data, and the file would take at least 20 s longer
@@ -1900,6 +1957,21 @@ path: string when kind=image
 kind: enum(local,online,connecting,offline,none)
 method: enum(lan,p2p_wifi,bluetooth,internet,relay)|null
 label: string|null
+carried?: array              # ADR 0027: the methods up now, the session's first, then its lanes', then `moving`'s
+carried[]: enum(lan,p2p_wifi,bluetooth,internet,relay)
+vpn?: object|null            # an Internet or relay route in `carried` through this side's VPN or the other side's
+vpn.ours: bool
+vpn.theirs: bool
+moving?: array               # the methods that moved file bytes in the last 1.5 s: the only icons in their colours
+moving[]: enum(lan,p2p_wifi,bluetooth,internet,relay)
+moving_label?: string        # "Sending over Bluetooth": the icons' tooltip while `moving` has any
+live_routes?: array          # every route a link is up on now, in the route order: one icon each
+live_routes[]: @live_route
+```
+
+```schema type.live_route
+method: enum(lan,p2p_wifi,bluetooth,internet,relay)
+state: enum(carrying,idle)   # carrying: file bytes or their acknowledgements crossed it in the last 2 s
 ```
 
 ```schema type.action
@@ -2439,6 +2511,10 @@ data.notifications.background?: object|null  # Android hosts with `background.re
 data.notifications.background.label: string  # "Stay reachable in the background"
 data.notifications.background.note: string   # what it costs in battery
 data.notifications.background.value: bool
+data.notifications.mobile_data?: object|null  # Android phones
+data.notifications.mobile_data.label: string  # "Use mobile data"
+data.notifications.mobile_data.note: string   # "Friends also sends and receives over mobile data, even on Wi-Fi."
+data.notifications.mobile_data.value: bool
 ```
 
 ```schema snapshot.received
@@ -2637,6 +2713,7 @@ conversation_id: string|null
 enabled?: bool
 preview?: bool
 background?: bool
+mobile_data?: bool
 ```
 
 ```schema intent.allow_notifications
@@ -2886,6 +2963,8 @@ follows. Every path in the code that exists only for a protocol 1 peer carries t
 | Bluetooth dial between a Mac and an Android phone | The Mac dials at once; the phone dials with 27-byte packets | The phone asks for full-size packets and the 2M PHY before the channel opens; the Mac waits 8 s for a phone whose last session here set bit 8 | A Mac dials a protocol 1 phone at once (its own dial is faster than that phone's); a protocol 2 phone and a protocol 1 Mac may both dial, and the race keeps one session |
 | Copies between one person's computers (ADR 0023) | A computer pulls files up to 25 MB, and You files of any size, by itself | Nothing copies until the person presses Download here on that computer | Serves every pull the protocol 1 computer makes, as before; pulls nothing from it until Download here. No bit: a copy is always the receiver's request |
 | Lanes for pulls (ADR 0025) | No lane with an own device; Get again only on the session (so too the protocol 2 releases up to 26.11.29-1) | The puller dials a lane when the pull is slow; WANT BLOCKS on a lane is served there | Its CLOSE `lane refused` leaves an own-device copy on the sync session; it serves an AGAIN WANT BLOCKS on a lane as the session's, which the pull counts as the session's; no stop HAVE goes to a lane that never came up |
+| Piece asks in pulls (ADR 0018 § 9.6) | No bit 9: a pull asks it for whole blocks (WANT BLOCKS), so too earlier protocol 2 releases | Bit 9 in every handshake with fast transfers; a pull asks a holder that sets it for 256 KiB slices (WANT with Pieces) and drops slices with a HAVE's Pieces | Asks it for whole blocks with WANT BLOCKS, and names whole blocks only in its HAVEs |
+| Network status for the route planner (ADR 0027) | No STATUS; PING carries no field | Field 57 of PING, STATUS: Wi-Fi and LAN as hashes keyed by the session, Internet, VPN kind, NAT class, Bluetooth, power and measured rates (byte layout in ADR 0027 § 1, vectors in `fixtures/routes/status-vectors.json`); sent at session start, on every change and once a second while a file moves | A released helper skips the field as an unknown tag; its peer plans from what it sees (sightings, live routes, measurements) and today's defaults for the rest, and shows no VPN for that side |
 
 ## Changing this protocol
 

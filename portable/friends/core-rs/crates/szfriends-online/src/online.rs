@@ -17,7 +17,7 @@ use crate::join::{JoinEvent, JoinPipes};
 
 #[path = "online_outcome.rs"]
 mod outcome;
-use crate::driver::{self, DirectBlocked, Driver, DriverEvent, Friends, SignalHost};
+use crate::driver::{self, DirectBlocked, Driver, Friends, SignalHost};
 use crate::host::{HostClient, HostInput, HostList};
 use crate::links::{LinkEvent, LinkFiles, Links};
 use crate::nat::classifier::NatClass;
@@ -50,6 +50,16 @@ pub struct OnlineConfig {
     pub membership: Option<crate::host::reservation::Membership>,
     /// Whether the ID from before joining a profile is still to be released (`host::release`).
     pub release_owed: Option<crate::host::release::ReleaseOwed>,
+    /// QUIC paths toward friends whose helper takes them (Friends protocol 3); off without the `quic` feature.
+    pub quic: QuicSide,
+}
+
+/// Friends protocol 3 online (ADR 0028 § 2): whether this side offers QUIC paths, and whether it is a phone, which is
+/// the QUIC client toward a computer (its network changes; a client moves with its connection, a server cannot).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicSide {
+    pub enabled: bool,
+    pub phone: bool,
 }
 
 impl std::fmt::Debug for OnlineConfig {
@@ -75,7 +85,20 @@ pub enum OnlineEvent {
         route: Route,
         initiator: bool,
     },
+    /// The same over a QUIC path (Friends protocol 3); never without the `quic` feature.
+    QuicStream {
+        friend: [u8; 32],
+        stream: crate::QuicStream,
+        route: Route,
+        initiator: bool,
+    },
     ReachChanged([u8; 32]),
+    /// A direct try toward this friend started or ended (ADR 0027); `direct`: direct carries the stream now.
+    DirectTry {
+        friend: [u8; 32],
+        trying: bool,
+        direct: bool,
+    },
     AttemptEnded {
         friend: [u8; 32],
         entry: crate::order::LogEntry,
@@ -96,6 +119,8 @@ enum Input {
     Driver(driver::Input),
     Host(HostInput),
     Reach([u8; 32]),
+    TryDirect([u8; 32]),
+    OpenRelay([u8; 32]),
     NearbyRoutesChanged,
     NetworkChanged,
     MembershipChanged,
@@ -109,6 +134,17 @@ enum Input {
     Stop(Sender<()>),
 }
 
+/// What this device's NAT looks like from the Internet on the current network, for the route planner's STATUS
+/// (ADR 0027 § 1, tags 7 and 8): the class and port step the host's STUN servers measured, and the server-reflexive
+/// IPv4 address the primary one saw. Unknown until the classifier has answered on this network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NatFacts {
+    pub class: NatClass,
+    /// The port step when the class is per destination, else 0.
+    pub step: i16,
+    pub public4: Option<std::net::Ipv4Addr>,
+}
+
 /// The handle the helper keeps. Dropping it stops the thread.
 #[derive(Debug)]
 pub struct Online {
@@ -116,6 +152,7 @@ pub struct Online {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Joining: whether this device holds an approval, so answers a new computer's code.
     pub holds_approval: Arc<std::sync::atomic::AtomicBool>,
+    nat: Arc<Mutex<NatFacts>>,
 }
 
 impl Online {
@@ -124,9 +161,15 @@ impl Online {
         let (events, receiver) = channel();
         let world = World::new(config, sender.clone(), events);
         let holds_approval = world.join.holds_approval.clone();
+        let nat = world.nat.clone();
         // Without the thread nothing happens online; the helper carries on nearby.
         let thread = std::thread::Builder::new().name("szfriends-online".into()).spawn(move || world.run(inbox)).ok();
-        (Self { inbox: Mutex::new(sender), thread: Mutex::new(thread), holds_approval }, receiver)
+        (Self { inbox: Mutex::new(sender), thread: Mutex::new(thread), holds_approval, nat }, receiver)
+    }
+
+    /// This device's NAT as last measured on the current network (unknown until measured).
+    pub fn nat(&self) -> NatFacts {
+        *self.nat.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn send(&self, input: Input) {
@@ -136,6 +179,16 @@ impl Online {
     /// The helper wants a session with this friend and no route ranking before Internet carries one.
     pub fn reach(&self, friend: [u8; 32]) {
         self.send(Input::Reach(friend));
+    }
+
+    /// The route planner wants a direct try toward this friend now (ADR 0027 rule 3).
+    pub fn try_direct_now(&self, friend: [u8; 32]) {
+        self.send(Input::TryDirect(friend));
+    }
+
+    /// The route planner opens the relay toward this friend now (ADR 0027 rule 5).
+    pub fn open_relay_now(&self, friend: [u8; 32]) {
+        self.send(Input::OpenRelay(friend));
     }
 
     pub fn nearby_routes_changed(&self) {
@@ -235,6 +288,7 @@ struct World {
     next_lookup: u64,
     loopback_only: bool,
     start: Instant,
+    nat: Arc<Mutex<NatFacts>>,
 }
 
 impl World {
@@ -246,6 +300,7 @@ impl World {
         let transport = if config.loopback_only { TransportConfig::loopback() } else { TransportConfig::default() };
         let mut driver = Driver::new(config.identity.clone(), transport, config.loopback_only, config.friends, sink);
         driver.context.direct_blocked = config.direct_blocked;
+        driver.context.quic = QuicSide { enabled: config.quic.enabled && cfg!(feature = "quic"), ..config.quic };
         driver.context.log_path = config.technique_log;
         let host_inbox = Mutex::new(inbox.clone());
         let host_sink: crate::host::HostSink = Arc::new(move |input| {
@@ -287,7 +342,20 @@ impl World {
             next_lookup: 1u64 << 48,
             loopback_only: config.loopback_only,
             start,
+            nat: Arc::default(),
         }
+    }
+
+    /// The NAT facts the helper reads, refreshed after every input (the class is per network and changes rarely).
+    fn share_nat(&mut self) {
+        let context = &mut self.driver.context;
+        let class = context.nat_class();
+        let facts = NatFacts {
+            class,
+            step: if class == NatClass::PerDestination { context.nat_step() } else { 0 },
+            public4: context.mapped_ipv4(),
+        };
+        *self.nat.lock().unwrap_or_else(|e| e.into_inner()) = facts;
     }
 
     fn now(&self) -> f64 {
@@ -325,6 +393,7 @@ impl World {
             self.by_id.tick(&mut self.host, now);
             self.join.tick(&mut self.host, now);
             self.settle();
+            self.share_nat();
         }
     }
 
@@ -336,6 +405,8 @@ impl World {
             Input::Driver(input) => self.driver.input(input, &mut Host { client: &mut self.host }),
             Input::Host(input) => self.host.input(input),
             Input::Reach(friend) => self.reach(friend),
+            Input::TryDirect(friend) => self.try_direct(friend),
+            Input::OpenRelay(friend) => self.open_relay(friend),
             Input::NearbyRoutesChanged => self.driver.nearby_routes_changed(&mut Host { client: &mut self.host }),
             Input::NetworkChanged => {
                 self.host.network_changed();
@@ -425,19 +496,6 @@ impl World {
         }
         for event in self.join.take_events() {
             let _ = self.events.send(OnlineEvent::Join(event));
-        }
-    }
-
-    fn forward_driver_events(&mut self) {
-        for event in self.driver.take_events() {
-            let event = match event {
-                DriverEvent::Stream { friend, stream, route, initiator } => {
-                    OnlineEvent::Stream { friend, stream, route, initiator }
-                }
-                DriverEvent::ReachChanged(friend) => OnlineEvent::ReachChanged(friend),
-                DriverEvent::AttemptEnded { friend, entry, .. } => OnlineEvent::AttemptEnded { friend, entry },
-            };
-            let _ = self.events.send(event);
         }
     }
 

@@ -247,7 +247,7 @@ fn locate<R: Runtime>(app: &AppHandle<R>, config: &Config<R>) -> Option<Located>
         }
         let native = app.try_state::<phone::native::Native<R>>()?.inner().clone();
         // Android's no-backup directory, or iOS's Application Support with Friends excluded from backups.
-        let (base, sdk) = native.dirs()?;
+        let (base, sdk, log_dirs) = native.dirs()?;
         let testing = test_home(config).is_some();
         let (state_dir, keys): (PathBuf, phone::Keys) = match test_home(config) {
             // A test home keeps its key in a file of its own, as the befriend tool seeds it.
@@ -258,6 +258,11 @@ fn locate<R: Runtime>(app: &AppHandle<R>, config: &Config<R>) -> Option<Located>
             None => (base.join("Friends"), phone::native::key_store(&native, &base)),
         };
         phone::keys::private_directory(&state_dir).ok()?;
+        // Friends log file: Android keeps it in the first of the app's external folders it can write to, which
+        // `adb pull` reads and other apps cannot; elsewhere, and if none can be written, next to the store.
+        let log_dir = log_dirs.iter().find_map(|dir| writable_log_dir(dir)).unwrap_or_else(|| state_dir.clone());
+        szfriends_helper::log::keep_on_phone(&log_dir);
+        link::log(&format!("log file in {}", log_dir.display()));
         if cfg!(target_os = "ios") && !native.exclude_from_backup(&state_dir) {
             link::log("Friends could not be kept out of backups; it stays off");
             return None;
@@ -291,6 +296,18 @@ fn locate<R: Runtime>(app: &AppHandle<R>, config: &Config<R>) -> Option<Located>
     }
     #[allow(unreachable_code)]
     None
+}
+
+/// `<dir>/friends`, made if needed, when a file can be created in it: a folder `adb shell` made belongs to the shell
+/// and refuses the app.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn writable_log_dir(dir: &std::path::Path) -> Option<PathBuf> {
+    let dir = dir.join("friends");
+    std::fs::create_dir_all(&dir).ok()?;
+    let probe = dir.join(".probe");
+    std::fs::write(&probe, b"").ok()?;
+    let _ = std::fs::remove_file(&probe);
+    Some(dir)
 }
 
 /// Whether this Mac can run the helper: an arm64-only helper on an Intel Mac reports Friends unavailable rather
@@ -337,6 +354,46 @@ pub fn init<R: Runtime>(config: Config<R>) -> TauriPlugin<R> {
             match phone::native::Native::register(&_api) {
                 Ok(native) => {
                     nearby::install(native.handle());
+                    // "Use mobile data" beside Wi-Fi: the Kotlin half holds the request for the cellular network and
+                    // says its handle (CellularPath.kt); the core binds its own sockets to it.
+                    #[cfg(target_os = "android")]
+                    {
+                        use szfriends_helper::nearby::cellular::{install, Answer, CellularNetwork};
+                        let handle = native.handle();
+                        install(Box::new(move |on| {
+                            let answer = handle
+                                .run_mobile_plugin::<serde_json::Value>("cellularPath", serde_json::json!({ "on": on }));
+                            let answer = match answer {
+                                Ok(answer) => answer,
+                                Err(error) => return Answer::Refused(error.to_string()),
+                            };
+                            if let Some(why) = answer["refused"].as_str() {
+                                return Answer::Refused(why.to_owned());
+                            }
+                            match answer["network"].as_str().and_then(|n| n.parse::<u64>().ok()) {
+                                Some(network) => Answer::Up(CellularNetwork {
+                                    handle: network,
+                                    interface: answer["interface"].as_str().map(str::to_owned),
+                                }),
+                                None => Answer::None,
+                            }
+                        }));
+                    }
+                    // A test build's network-conditions tool: `cellular on|off` binds the app to the phone's cellular
+                    // network through the Kotlin half (NearbyPlugin.netsimCellular).
+                    #[cfg(all(target_os = "android", feature = "netsim"))]
+                    {
+                        let handle = native.handle();
+                        szfriends_helper::netsim::control::set_cellular(Box::new(move |on| {
+                            let answer = handle.run_mobile_plugin::<serde_json::Value>(
+                                "netsimCellular",
+                                serde_json::json!({ "on": on }),
+                            );
+                            answer
+                                .map(|answer| answer["result"].as_str().unwrap_or("cellular").to_owned())
+                                .map_err(|error| error.to_string())
+                        }));
+                    }
                     app.manage(native);
                 }
                 Err(error) => link::log(&format!("no platform half: {error}")),

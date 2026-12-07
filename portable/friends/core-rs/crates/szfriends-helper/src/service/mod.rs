@@ -20,17 +20,20 @@
 //! - links ([`friend_links`], `links.rs`, `link_receive.rs`; PROTOCOL.md § Links): Add from a mention or a friend
 //!   link, download links made and served, and download links received through a guest connection to the host.
 //!
-//! Search answers `unavailable` until its area comes over. Reset Friends replaces the service with a new identity's,
-//! so whoever runs it answers that ([`reset`]).
+//! - pictures ([`pictures`]), previews of files ([`thumbnails`]), search, Try again and key review ([`review`]).
+//!
+//! Reset Friends replaces the service with a new identity's, so whoever runs it answers that ([`reset`]).
 
 mod again;
 mod blocks;
 mod boost;
+mod cellular;
 mod device_files;
 mod devices;
 mod direct_wifi;
 mod facts;
 mod friend_links;
+mod idle_report;
 mod intents;
 mod lanes;
 mod link;
@@ -49,16 +52,24 @@ mod online;
 #[path = "online_off.rs"]
 mod online;
 mod own_lanes;
+mod path_meter;
+mod pictures;
+mod probe;
 pub(crate) mod pulls;
 mod radio_pace;
 pub mod reset;
+mod review;
 mod room;
+mod route_view;
+mod routes;
 pub mod seed;
 mod serving;
 mod sessions;
 mod shown_files;
 mod tcp_health;
 mod test_routes;
+mod thumbnails;
+mod timers;
 mod transfers;
 mod views;
 mod write_rate;
@@ -201,20 +212,52 @@ impl Service {
         let (identity, _) = manager.load_or_create(recorded).map_err(|e| StartError::Identity(format!("{e:?}")))?;
         let options = szfriends_core::store::StoreOptions { received: Some(received), ..Default::default() };
         let mut store = Store::open_with(state_dir, options).map_err(|e| StartError::Store(e.to_string()))?;
-        if recorded == StoreIdentity::NoStore {
+        if matches!(recorded, StoreIdentity::NoStore | StoreIdentity::Unrecorded { .. }) {
+            if let StoreIdentity::Unrecorded { holds_history } = recorded {
+                log!("store made without an identity record (holds history: {holds_history}): recording this key");
+            }
             store.record_identity(&identity.public_key()).map_err(|e| StartError::Store(e.to_string()))?;
         }
-        Ok(Self::run(identity, store))
+        let service = Self::run(identity, store);
+        // A test build's network conditions (`crate::netsim`): its control, and the network change it announces.
+        #[cfg(feature = "netsim")]
+        {
+            let input = service.input.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let changed = move || {
+                let _ = input.send(Input::System(SystemEvent::NetworkChanged));
+            };
+            crate::netsim::control::start(state_dir, Box::new(changed));
+            let input = service.input.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            crate::netsim::control::set_sighting(Box::new(move || {
+                let sighting = crate::netsim::control::synthetic_sighting();
+                let _ = input.send(Input::Nearby(crate::nearby::Event::Sighted(sighting)));
+            }));
+            let input = Mutex::new(service.input.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            crate::netsim::control::set_service(Box::new(move |verb, rest| {
+                let (verb, rest) = (verb.to_string(), rest.to_string());
+                let (answer, answered) = channel();
+                let job = move |state: &mut State| {
+                    let _ = answer.send(state.netsim_service(&verb, &rest));
+                };
+                let _ = input.lock().unwrap_or_else(|e| e.into_inner()).send(Input::Deferred(Box::new(job)));
+                answered.recv_timeout(Duration::from_secs(10)).map_err(|_| "the service did not answer".to_string())?
+            }));
+        }
+        Ok(service)
     }
 
     fn run(identity: Identity, store: Store) -> Arc<Self> {
-        let switches = compiled_test_switches();
+        let switches = test_routes::compiled_test_switches();
         if !switches.is_empty() {
             log!("test build: compiled with {} (never a release)", switches.join(", "));
         }
         let (input, inbox) = channel();
         let busy = Arc::new(AtomicBool::new(false));
         let identity_key = Some(identity.public_key());
+        // Messages stored before mentions were folded as their labels are found by those labels from now on.
+        if let Err(error) = szfriends_core::presentation::search::refold(&store) {
+            log!("search could not refold earlier messages: {error}");
+        }
         let state = State::new(identity, store, input.clone(), busy.clone());
         let capabilities = state.capabilities.clone();
         let spawned = std::thread::Builder::new().name("szfriends-service".into()).spawn(move || run(state, inbox));
@@ -323,6 +366,8 @@ pub const ENV_TEST_LANES: &str = "SZFRIENDS_TEST_LANES";
 pub const ENV_TEST_AES_LANES: &str = "SZFRIENDS_TEST_AES_LANES";
 pub const ENV_TEST_AES_SESSION: &str = "SZFRIENDS_TEST_AES_SESSION";
 pub const ENV_TEST_COMPRESSED_PARTS: &str = "SZFRIENDS_TEST_COMPRESSED_PARTS";
+/// A test home's switch for piece asks in pulls (ADR 0018 § 9.6): "0" plays a holder released before them.
+pub const ENV_TEST_PIECE_ASKS: &str = "SZFRIENDS_TEST_PIECE_ASKS";
 pub(crate) use test_routes::{route_name, route_rates};
 pub use test_routes::{ENV_TEST_ROUTE_BUFFERS, ENV_TEST_ROUTE_DELAYS, ENV_TEST_ROUTE_RATES, ENV_TEST_ROUTE_SILENCE};
 
@@ -356,8 +401,12 @@ pub(crate) struct State {
     pub finishing: HashMap<String, std::time::Instant>,
     /// What each route carried for each transfer moving, for its bar, routes, speed and time left (`meter.rs`).
     pub meter: std::cell::RefCell<szfriends_core::transfer::RouteMeter>,
+    /// ADR 0027: the route planner's pairs, STATUS in and out, this device's status (`routes/`).
+    pub(crate) routes: routes::RoutesArea,
     /// ADR 0019: the Wi-Fi Direct boost (`boost.rs`).
     pub(crate) boost: boost::BoostArea,
+    /// Mobile data: beside Wi-Fi on Android, or kept off by Settings' "Use mobile data" (`cellular.rs`).
+    pub(crate) cellular: cellular::CellularArea,
     /// Get again and own-device copies asked for by blocks on fast sessions (ADR 0018 § 4), which both helpers
     /// answer. Served by blocks whenever asked; asked for by offset only in a test home that says so
     /// (`SZFRIENDS_TEST_COPIES_BY_BLOCKS=0`).
@@ -382,32 +431,42 @@ pub(crate) struct State {
     pub notify: notifications::NotifyArea,
     /// The files the open conversations show, looked at for moves and deletions (`shown_files.rs`).
     pub shown_files: shown_files::ShownFiles,
+    /// File previews being drawn, and received files looked at for one (`thumbnails.rs`).
+    pub(crate) thumbnails: thumbnails::ThumbnailArea,
     /// Something changed since the views were last brought up to date.
     pub dirty: bool,
     /// When the views were last brought up to date: while a copy runs every PART marks them changed, and building
     /// every view's snapshot after each one took most of a phone core (LAN copies held near 15 MB/s), so they are
     /// brought up to date at most every VIEWS_EVERY while a copy moves.
     pub views_at: Option<std::time::Instant>,
+    /// The sessions moving file bytes when the views last heard (the route meter's): the route icons are coloured
+    /// while they move, and turn grey once they stop, without waiting for another change.
+    pub moving_shown: Vec<(u64, usize)>,
+    /// The sessions carrying file bytes or acknowledgements when the views last heard: their links are drawn carrying,
+    /// and idle once they stop (`live_routes`), without waiting for another change.
+    pub carrying_shown: Vec<(u64, usize)>,
+    /// Which paths of each iroh session carry, as drawn (`path_meter.rs`).
+    pub(crate) path_meter: path_meter::PathMeter,
+    /// The transfers waiting when the views last heard (nothing moved for a few seconds): their cards say so, and
+    /// drop the speed and time left, without waiting for another change.
+    pub waiting_shown: Vec<String>,
+    /// Periodic work that runs again only once its inputs changed (`timers.rs`).
+    pub(crate) gates: timers::Gates,
+    /// What the periodic work did, logged once a minute (`idle_report.rs`).
+    pub(crate) idle: idle_report::IdleReport,
     /// Answered once the thread has closed the store (shutdown).
     stopped: Option<Sender<()>>,
 }
 
-/// Friends' compile-time test switches this core was built with (test builds only; tools/release.sh refuses them), so
-/// a build that has one says so in its log at every start, whichever platform it runs on.
-fn compiled_test_switches() -> Vec<&'static str> {
-    [
-        ("SZFRIENDS_TEST_INTERNET_ONLY", option_env!("SZFRIENDS_TEST_INTERNET_ONLY")),
-        ("SZFRIENDS_TEST_BLUETOOTH_ONLY", option_env!("SZFRIENDS_TEST_BLUETOOTH_ONLY")),
-        ("SZFRIENDS_TEST_STACK_LOG", option_env!("SZFRIENDS_TEST_STACK_LOG")),
-        ("SZFRIENDS_TEST_SCTP", option_env!("SZFRIENDS_TEST_SCTP")),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.map(|_| name))
-    .collect()
-}
-
 /// How often the views are brought up to date at most (`State::views_at`).
 const VIEWS_EVERY: Duration = Duration::from_millis(100);
+/// The loop's shortest wait after a pass that received nothing: a time left in the past by mistake costs at most 200
+/// passes a second, never a core (`run`).
+const FLOOR: Duration = Duration::from_millis(5);
+/// How often holding the loop at `FLOOR` is logged at most, and after how many passes in a row (one alone is a time
+/// met exactly as the pass ran, cleared by the next).
+const FLOOR_LOG_EVERY: Duration = Duration::from_secs(60);
+const FLOOR_LOG_AFTER: u32 = 10;
 
 fn run(mut state: State, inbox: Receiver<Input>) {
     #[cfg(feature = "online")]
@@ -415,16 +474,42 @@ fn run(mut state: State, inbox: Receiver<Input>) {
     state.boost_launched();
     state.start_nearby();
     let mut later = std::collections::VecDeque::new();
+    let mut ticked = std::time::Instant::now();
+    // The last pass received nothing (its wait ran out): due again at once means a time nothing clears.
+    let mut woke_by_time = false;
+    let (mut floored, mut floor_logged): (u32, Option<std::time::Instant>) = (0, None);
+    let mut in_a_row = 0u32;
     loop {
-        let mut wait = state.next_wakeup().min(Duration::from_millis(250));
+        // The next deadline any timer has, or the periodic work's next turn (four times a second while anything moves,
+        // once a second while idle: `State::tick_every`).
+        let tick_every = state.tick_every();
+        let mut wait = state.next_wakeup().min(tick_every.saturating_sub(ticked.elapsed()));
         if state.dirty {
             let since = state.views_at.map_or(VIEWS_EVERY, |at| at.elapsed());
             wait = wait.min(VIEWS_EVERY.saturating_sub(since));
+        }
+        if woke_by_time && later.is_empty() && wait.is_zero() {
+            wait = FLOOR;
+            floored += 1;
+            in_a_row += 1;
+            if in_a_row >= FLOOR_LOG_AFTER && floor_logged.is_none_or(|at| at.elapsed() >= FLOOR_LOG_EVERY) {
+                crate::log!(
+                    "service loop: due again at once with nothing received, {in_a_row} passes in a row ({floored} \
+                     since last said); waiting {} ms each time; past due: {}",
+                    FLOOR.as_millis(),
+                    state.past_due()
+                );
+                floor_logged = Some(std::time::Instant::now());
+                floored = 0;
+            }
+        } else {
+            in_a_row = 0;
         }
         let next = match later.pop_front() {
             Some(input) => Ok(input),
             None => inbox.recv_timeout(wait),
         };
+        woke_by_time = matches!(next, Err(RecvTimeoutError::Timeout));
         match next {
             Ok(input) => {
                 let link = matches!(input, Input::Link(_));
@@ -447,12 +532,40 @@ fn run(mut state: State, inbox: Receiver<Input>) {
                     }
                 }
             }
-            Err(RecvTimeoutError::Timeout) => state.tick(),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        state.idle.pass();
+        // Also while a copy's bytes never let the inbox time out (staged dials, reconsider).
+        if ticked.elapsed() >= state.tick_every() || state.tick_due() {
+            ticked = std::time::Instant::now();
+            state.tick();
+        }
         state.service_sessions();
+        let moving_now = state.meter.borrow().moving_sessions(szfriends_core::session::monotonic_now().as_secs_f64());
+        if moving_now != state.moving_shown {
+            state.moving_shown = moving_now;
+            state.changed();
+        }
+        let carrying_now =
+            state.meter.borrow().carrying_sessions(szfriends_core::session::monotonic_now().as_secs_f64());
+        if carrying_now != state.carrying_shown {
+            state.carrying_shown = carrying_now;
+            state.changed();
+        }
+        if state.read_paths(szfriends_core::session::monotonic_now().as_secs_f64()) {
+            state.changed();
+        }
+        let waiting_now = state.meter.borrow().waiting(szfriends_core::session::monotonic_now().as_secs_f64());
+        if waiting_now != state.waiting_shown {
+            state.waiting_shown = waiting_now;
+            state.changed();
+        }
         state.look_at_shown_files();
         state.notify_pass(state.dirty);
+        if state.dirty {
+            state.thumbnails_pass();
+        }
         // Only while a copy moves; otherwise every change shows at once. (The 40 s stall once blamed on the throttle
         // in szfriends-interop's pulls test was the friend's Get again slot, held for a minute after a serve by
         // blocks: AgainServer::finished_serving. The throttle only moved the timing that let the friend serve.)

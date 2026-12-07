@@ -24,6 +24,7 @@ import android.content.ClipData
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -33,6 +34,7 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -93,12 +95,17 @@ class FolderArgs {
 }
 
 /** "Send to a friend" in the system's share sheet (AndroidManifest.xml): the files go to the app's own activity,
- * which may read them, and Friends opens on the list to choose who receives them. */
+ * which may read them, and Friends opens on the list to choose who receives them. Any app can share here, so an
+ * item this activity may not read is left out: passing it on would ask the system to grant a permission this app
+ * does not have, which threw and closed the whole app. What was left out, or a share with no file in it (text, a
+ * link), is said in a toast. */
 class ShareActivity : Activity() {
   override fun onCreate(savedInstanceState: android.os.Bundle?) {
     super.onCreate(savedInstanceState)
-    val uris = sharedUris(intent)
+    val shared = sharedUris(intent)
+    val uris = shared.filter(::readable)
     val launch = packageManager.getLaunchIntentForPackage(packageName)
+    var sent = false
     if (uris.isNotEmpty() && launch != null) {
       launch.action = ACTION_SHARED
       launch.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
@@ -108,10 +115,45 @@ class ShareActivity : Activity() {
       launch.addFlags(
         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
       )
-      startActivity(launch)
+      sent = try {
+        startActivity(launch)
+        true
+      } catch (e: RuntimeException) {
+        false
+      }
     }
+    // Text or a link shared here carries no file; anything left out is said, so a share never ends in nothing.
+    val text = when {
+      shared.isEmpty() -> "Only files can be sent to a friend."
+      !sent -> unopenedText(shared.size, shared.size)
+      else -> unopenedText(shared.size - uris.size, shared.size)
+    }
+    text?.let { Toast.makeText(applicationContext, it, Toast.LENGTH_LONG).show() }
     finish()
   }
+
+  /** Whether this app may read `uri`, as the system checks before it grants that on: a content item through a grant
+   * or an open provider, a file on a path this app can read. Nothing is opened. */
+  private fun readable(uri: Uri): Boolean = try {
+    when (uri.scheme) {
+      ContentResolver.SCHEME_CONTENT -> checkUriPermission(
+        uri, android.os.Process.myPid(), android.os.Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION
+      ) == PackageManager.PERMISSION_GRANTED
+      ContentResolver.SCHEME_FILE -> uri.path?.let { File(it).canRead() } ?: false
+      else -> false
+    }
+  } catch (e: RuntimeException) {
+    false
+  }
+}
+
+/** What the person is told when `missed` of the `total` files they shared could not be read; null when none. */
+internal fun unopenedText(missed: Int, total: Int): String? = when {
+  missed <= 0 -> null
+  missed == total && total == 1 -> "That file couldn’t be opened, so it wasn’t sent."
+  missed == total -> "Those files couldn’t be opened, so they weren’t sent."
+  missed == 1 -> "One file couldn’t be opened and was left out."
+  else -> "$missed files couldn’t be opened and were left out."
 }
 
 /** What ShareActivity hands the app's activity. */
@@ -121,8 +163,14 @@ internal const val ACTION_SHARED = "com.shenzhen.friends.action.SHARED"
 internal fun sharedUris(intent: Intent?): List<Uri> {
   if (intent == null) return emptyList()
   val found = LinkedHashSet<Uri>()
-  @Suppress("DEPRECATION")
-  when (val stream = intent.extras?.get(Intent.EXTRA_STREAM)) {
+  // Another app's extras can hold anything, a class this app cannot unparcel included: that share carries nothing.
+  val stream = try {
+    @Suppress("DEPRECATION")
+    intent.extras?.get(Intent.EXTRA_STREAM)
+  } catch (e: RuntimeException) {
+    null
+  }
+  when (stream) {
     is Uri -> found.add(stream)
     is ArrayList<*> -> stream.filterIsInstance<Uri>().forEach { found.add(it) }
   }
@@ -185,6 +233,7 @@ class NotifyPostArgs {
   var time: String? = null
   var reply: NotifyReplyArgs? = null
   var open: NotifyOpenArgs = NotifyOpenArgs()
+  var silent: Boolean = false
 }
 
 @InvokeArg
@@ -249,11 +298,13 @@ class FriendsPlugin(private val activity: Activity) : NearbyPlugin(activity) {
 
   /**
    * Each of `uris` copied into `folder/<n>/<name>` as it is read, in 64 KiB pieces (a large file never sits whole in
-   * memory), and answered as `{files: [{path}]}`; a file that cannot be read is left out.
+   * memory), and answered as `{files: [{path}]}`; a file that cannot be read is left out, and with `tell` the person
+   * is told so (a share's item the system let through but its app no longer serves: gone, offline, its app stopped).
    */
-  private fun copyInto(invoke: Invoke, folder: File, uris: List<Uri>) {
+  private fun copyInto(invoke: Invoke, folder: File, uris: List<Uri>, tell: Boolean = false) {
     Thread {
       val files = app.tauri.plugin.JSArray()
+      var missed = 0
       uris.forEachIndexed { index, uri ->
         val directory = File(folder, index.toString())
         val target = File(directory, plainName(displayName(uri)))
@@ -272,10 +323,17 @@ class FriendsPlugin(private val activity: Activity) : NearbyPlugin(activity) {
             true
           } ?: false
           if (copied) files.put(JSObject().put("path", target.absolutePath))
-          else directory.deleteRecursively()
+          else {
+            directory.deleteRecursively()
+            missed++
+          }
         } catch (e: Exception) {
           directory.deleteRecursively()
+          missed++
         }
+      }
+      if (tell) unopenedText(missed, uris.size)?.let { text ->
+        activity.runOnUiThread { Toast.makeText(activity.applicationContext, text, Toast.LENGTH_LONG).show() }
       }
       invoke.resolve(JSObject().put("files", files))
     }.start()
@@ -312,7 +370,7 @@ class FriendsPlugin(private val activity: Activity) : NearbyPlugin(activity) {
     val folder = File(invoke.parseArgs(FolderArgs::class.java).folder)
     val uris = synchronized(shared) { ArrayList(shared).also { shared.clear() } }
     if (uris.isEmpty()) return invoke.resolve(JSObject())
-    copyInto(invoke, folder, uris)
+    copyInto(invoke, folder, uris, tell = true)
   }
 
   @Command
@@ -324,6 +382,13 @@ class FriendsPlugin(private val activity: Activity) : NearbyPlugin(activity) {
     // What the person's other computers call this phone: the name in Settings ▸ About, else the model.
     val named = Settings.Global.getString(activity.contentResolver, Settings.Global.DEVICE_NAME)
     result.put("name", if (named.isNullOrBlank()) Build.MODEL else named)
+    // Where Friends' log file may go, best first: the app's external folders, which `adb pull` reads. Asking for
+    // them makes the system create them, owned by this app; a folder made earlier by `adb shell` is not writable
+    // here, so the core takes the first one it can write to.
+    val logs = org.json.JSONArray()
+    listOfNotNull(activity.getExternalFilesDir(null), activity.externalMediaDirs.firstOrNull(), activity.externalCacheDir)
+      .forEach { logs.put(it.absolutePath) }
+    result.put("logs", logs)
     invoke.resolve(result)
   }
 
@@ -638,7 +703,7 @@ class FriendsPlugin(private val activity: Activity) : NearbyPlugin(activity) {
     val args = invoke.parseArgs(NotifyPostArgs::class.java)
     val reply = args.reply?.let { ReplyLabels(it.label, it.placeholder, it.send) }
     val request = Request(args.key, args.kind, args.channel, args.thread, args.title, args.body, args.time,
-      args.open.url, reply)
+      args.open.url, reply, args.silent)
     done(invoke, Notifications.post(activity, request))
   }
 

@@ -8,9 +8,9 @@
 //! signalling and has no timers): Signalling until both descriptions are applied; PlainChecks for 5 s; HardNAT for up
 //! to 12 s more when exactly one side maps per destination; Relay once the budget ran out with no other route working;
 //! Relayed while the relay carries the stream (direct retried again and again, RELAYED_RETRY_GAP ±20% after each try
-//! ends: the owner's relay rule, ADR 0020); Standby while another route carries the session (direct retried after
-//! 30 s, doubling to 300 s, ±20%; when that route goes, direct is tried once more before the relay opens); Direct;
-//! Ended.
+//! ends: the owner's relay rule, ADR 0020); Standby while another route carries the session (no timer of its own:
+//! the route planner asks for each direct try with [`Order::try_direct_now`], ADR 0027 rule 3; when that route goes,
+//! direct is tried once more before the relay opens); Direct; Ended.
 
 mod peer;
 #[cfg(test)]
@@ -24,17 +24,23 @@ use crate::transport::{Kind, Purpose, Role, Route, Technique};
 
 pub const PLAIN_CHECKS_BUDGET: f64 = 5.0;
 pub const HARD_NAT_BUDGET: f64 = 12.0;
-pub const RETRY_FIRST: f64 = 30.0;
 /// Test builds only, never a release: set SZFRIENDS_TEST_INTERNET_ONLY when compiling the core and own devices and
 /// friends are reached over the Internet's direct routes alone (no nearby dial to them, no relay), so a test measures
 /// the peer-to-peer route by itself. The Mac helper's FRIENDS_TEST_BUILD_FLAGS does the same.
 pub const TEST_INTERNET_ONLY: bool = option_env!("SZFRIENDS_TEST_INTERNET_ONLY").is_some();
-pub const RETRY_MAX: f64 = 300.0;
 pub const RETRY_JITTER: f64 = 0.2;
-pub const RETRY_SIGNALLING_LIMIT: f64 = 10.0;
+/// A retry beside a carrying route (the relay, or a nearby route in Standby): how long its signalling may take, then
+/// how long its plain checks run. Short: the first attempt already gathered and measured, so a retry that cannot
+/// connect within these fails fast and the next starts after the planner's gap (1 s, longer only after repeated
+/// failures). A retry that finds a newly mapping side still gets the hard-NAT budget.
+pub const RETRY_SIGNALLING_LIMIT: f64 = 4.0;
+pub const RETRY_CHECKS_BUDGET: f64 = 3.0;
 /// While the relay carries the stream, the next direct try starts this long (±20%) after the last one ended: the relay
-/// is the last resort, so a direct path that becomes possible takes over within about one try (ADR 0020).
+/// is the last resort, so a direct path that becomes possible takes over within about one try (ADR 0020). Each try in a
+/// row that failed doubles it, up to RELAYED_RETRY_MOST: a direct path that never works is not tried every few
+/// seconds for as long as the relay carries. Going direct or another network starts again at the shortest.
 pub const RELAYED_RETRY_GAP: f64 = 1.0;
+pub const RELAYED_RETRY_MOST: f64 = 30.0;
 
 fn better(a: RouteMethod, b: RouteMethod) -> bool {
     rank(a as u8) < rank(b as u8)
@@ -135,7 +141,8 @@ pub struct Order {
     retry_hard_nat_due: bool,
     retry_deadline: f64,
     retry_at: f64,
-    retry_interval: f64,
+    /// Direct tries in a row that failed while the relay carried (the gap to the next one doubles with each).
+    relayed_failed: u32,
     /// The route carrying the session outside this attempt went while in Standby: direct is tried once more, and only
     /// when that try fails does the relay open (ADR 0020: the relay only once every other route failed).
     relay_after_retry: bool,
@@ -161,7 +168,7 @@ impl Order {
             retry_hard_nat_due: false,
             retry_deadline: f64::INFINITY,
             retry_at: f64::INFINITY,
-            retry_interval: RETRY_FIRST,
+            relayed_failed: 0,
             relay_after_retry: false,
             first_descriptions_at: None,
             log: LogEntry {
@@ -361,6 +368,32 @@ impl Order {
         0
     }
 
+    /// The kind whose stream carries the session now.
+    pub fn carrier(&self) -> Option<Kind> {
+        self.carrier
+    }
+
+    /// The stream that carried ended and the iroh connection that stood by beside it carries now (ADR 0028 § 2): on
+    /// the relay, direct is retried as for any relayed stream.
+    pub fn carrier_replaced(&mut self, kind: Kind, route: Route, now: f64, random: f64) -> u32 {
+        if self.ended() {
+            return 0;
+        }
+        self.carrier = Some(kind);
+        self.log.final_technique = route.technique;
+        self.direct_open = false;
+        if kind != Kind::Relay || route.method() == RouteMethod::Internet {
+            self.phase = Phase::Direct;
+            return 0;
+        }
+        self.phase = Phase::Relayed;
+        self.relay_open = true;
+        self.log.relay_needed = true;
+        self.relayed_failed = 0;
+        self.schedule_relayed_retry(now, random);
+        0
+    }
+
     pub fn stream_closed(&mut self, kind: Kind) -> u32 {
         if self.ended() || Some(kind) != self.carrier {
             return 0;
@@ -368,7 +401,7 @@ impl Order {
         self.end_with(EndReason::StreamClosed)
     }
 
-    fn leave_relay_for_other_route(&mut self, now: f64, random: f64) -> u32 {
+    fn leave_relay_for_other_route(&mut self, _now: f64, _random: f64) -> u32 {
         let mut actions = 0;
         if self.relay_open {
             actions |= action::CLOSE_RELAY;
@@ -378,9 +411,7 @@ impl Order {
             self.carrier = None;
         }
         self.phase = Phase::Standby;
-        if !self.retry_running {
-            self.schedule_periodic_retry(RETRY_FIRST, now, random);
-        }
+        self.retry_at = f64::INFINITY;
         actions
     }
 
@@ -414,6 +445,7 @@ impl Order {
         if self.ended() || self.phase == Phase::Direct {
             return 0;
         }
+        self.relayed_failed = 0;
         if self.role != Role::Offerer {
             return action::SIGNAL_NETWORK_CHANGE;
         }
@@ -430,11 +462,44 @@ impl Order {
                 self.log.direct_retries += 1;
                 actions | action::OPEN_DIRECT
             }
-            _ => {
-                self.retry_interval = RETRY_FIRST / 2.0;
-                self.open_retry(now)
-            }
+            _ => self.open_retry(now),
         }
+    }
+
+    /// The route planner wants a direct try now (ADR 0027 rule 3): in Standby or Relayed, and no try running, one
+    /// opens at once. Only the offerer tries; anything else (a try or the first checks running, direct carrying, the
+    /// relay opening) answers nothing.
+    pub fn try_direct_now(&mut self, now: f64) -> u32 {
+        if self.ended() || self.role != Role::Offerer || self.retry_running {
+            return 0;
+        }
+        if !matches!(self.phase, Phase::Standby | Phase::Relayed) {
+            return 0;
+        }
+        self.open_retry(now)
+    }
+
+    /// The route planner opens the relay now (ADR 0027 rule 5): no route carries the session and every feasible direct
+    /// route was tried and failed since the inputs last changed. Only the offerer, standing by with no try running and
+    /// the relay not open, opens it, exactly as a spent budget does (ADR 0020); the route it stood by for is gone, so
+    /// the relay is not left again for it until the helper says a route works. Anything else (a try or the first
+    /// checks running, the relay or direct already there, a test build that never relays) answers nothing.
+    pub fn open_relay_now(&mut self, now: f64, random: f64) -> u32 {
+        if self.ended() || self.role != Role::Offerer || self.retry_running || TEST_INTERNET_ONLY {
+            return 0;
+        }
+        if self.phase != Phase::Standby || self.relay_open {
+            return 0;
+        }
+        self.other_route = RouteMethod::None;
+        self.relay_after_retry = false;
+        self.budget_spent(now, random)
+    }
+
+    /// Whether a direct try runs now: the first checks, or a retry beside another route.
+    pub fn direct_trying(&self) -> bool {
+        !self.ended()
+            && (self.retry_running || matches!(self.phase, Phase::Signalling | Phase::PlainChecks | Phase::HardNat))
     }
 
     pub fn local_nat_class_changed(&mut self, local: NatClass) -> u32 {
@@ -461,5 +526,10 @@ impl Order {
 
     pub fn close(&mut self) -> u32 {
         self.end_with(EndReason::Closed)
+    }
+
+    /// The attempt ran out of time with no stream: no way to the friend was found.
+    pub fn give_up(&mut self) -> u32 {
+        self.end_with(EndReason::Unreachable)
     }
 }

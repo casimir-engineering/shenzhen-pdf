@@ -32,7 +32,8 @@ static const struct {
     const char *fixture, *conversation_id, *tooltip, *css_class, *says;
     SZFriendsGtkGlyphKind glyph;
 } cases[] = {
-    {"online-conversation-kenji-relay.json", "c_kenji", "Online, through the Friends relay", "szfriends-route-online",
+    /* Up and moving nothing: grey (only a route moving data is in its colour). */
+    {"online-conversation-kenji-relay.json", "c_kenji", "Online, through the Friends relay", "szfriends-carried-idle",
      "Through the Friends relay, about 1 min", SZFRIENDS_GTK_GLYPH_ROUTE_RELAY},
     {"online-conversation-priya-connecting.json", "c_priya", "Connecting to Priya…", "szfriends-route-offline",
      "Connecting to Priya…", SZFRIENDS_GTK_GLYPH_ROUTE_INTERNET},
@@ -54,7 +55,8 @@ static void test_online_conversations(void) {
             szfg_pump_for(50);
             szfg_conv_layout(conv);
             GtkWidget *line = find_named(szfg_conv_content(conv), "szfriends.header-route");
-            GtkWidget *glyph = line ? gtk_widget_get_first_child(line) : NULL;
+            GtkWidget *icons = find_named(szfg_conv_content(conv), "szfriends.header-route-icons");
+            GtkWidget *glyph = icons ? gtk_widget_get_first_child(icons) : NULL;
             EXPECT(glyph && szfriends_gtk_glyph_get_kind(glyph) == cases[i].glyph && gtk_widget_get_visible(glyph) &&
                        gtk_widget_has_css_class(glyph, cases[i].css_class) &&
                        !g_strcmp0(gtk_widget_get_tooltip_text(line), cases[i].tooltip),

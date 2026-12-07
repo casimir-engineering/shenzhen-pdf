@@ -57,13 +57,16 @@ const CGFloat SZFriendsHeaderHeight = 48;
 @property(nonatomic, readonly) NSRect routeIconRect; // as last drawn; NSZeroRect without one
 @end
 
-// The route icon before the route line, as rows show it: 11 pt, 4 pt from the words.
-static const CGFloat SZFHeaderRouteIcon = 11, SZFHeaderRouteGap = 4;
+// The route icon after the route line, on its right as rows show it: 11 pt, 4 pt from the words. With `carried` (ADR
+// 0027), one per method connected now, 2 pt apart, each in its route's colour only while it moves data.
+static const CGFloat SZFHeaderRouteIcon = 11, SZFHeaderRouteGap = 4, SZFHeaderCarriedGap = 2;
 
 @implementation SZFriendsHeaderTitleButton
 
 - (CGFloat)routeIconWidth {
-    return self.subtitle.length && SZFriendsRouteGlyph(self.route) ? SZFHeaderRouteIcon + SZFHeaderRouteGap : 0;
+    if (!self.subtitle.length || !SZFriendsRouteGlyph(self.route)) return 0;
+    NSUInteger carried = SZFriendsCarriedGlyphs(self.route).count;
+    return SZFriendsCarriedIconsWidth(MAX(carried, 1), SZFHeaderRouteIcon, SZFHeaderCarriedGap) + SZFHeaderRouteGap;
 }
 
 - (CGFloat)fittingWidth {
@@ -84,7 +87,7 @@ static const CGFloat SZFHeaderRouteIcon = 11, SZFHeaderRouteGap = 4;
 
 - (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)data {
     (void)view, (void)tag, (void)point, (void)data;
-    return SZFStr(self.route, @"label") ?: @"";
+    return SZFriendsRouteTip(self.route) ?: @"";
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -120,23 +123,30 @@ static const CGFloat SZFHeaderRouteIcon = 11, SZFHeaderRouteGap = 4;
                                   appearance.secondaryTextColor);
     _routeIconRect = NSZeroRect;
     if (!self.subtitle.length) return;
-    // The icon and the words centred together; the words truncate first when the name leaves them little room.
+    // The words and the icons after them centred together; the words truncate first when the name leaves them little
+    // room. The icons sit on the right of the words, as on a row (ADR 0027 § 4).
     CGFloat icon = [self routeIconWidth];
     CGFloat lineWidth = MIN(ceil([self.subtitle sizeWithAttributes:subtitleAttributes].width) + icon,
                             NSWidth(self.bounds) - 16);
     CGFloat lineX = floor((NSWidth(self.bounds) - lineWidth) / 2);
-    if (icon > 0) {
-        _routeIconRect = NSMakeRect(lineX, y + titleHeight + floor((subtitleHeight - SZFHeaderRouteIcon) / 2),
-                                    SZFHeaderRouteIcon, SZFHeaderRouteIcon);
-        SZFriendsDrawRouteIcon(SZFriendsRouteGlyph(self.route), _routeIconRect, subtitleColor);
-    }
     NSMutableParagraphStyle *line = [paragraph mutableCopy];
     line.alignment = icon > 0 ? NSTextAlignmentLeft : NSTextAlignmentCenter;
     NSMutableDictionary *lineAttributes = [subtitleAttributes mutableCopy];
     lineAttributes[NSParagraphStyleAttributeName] = line;
-    [self.subtitle drawWithRect:NSMakeRect(lineX + icon, y + titleHeight, lineWidth - icon, subtitleHeight)
+    [self.subtitle drawWithRect:NSMakeRect(lineX, y + titleHeight, lineWidth - icon, subtitleHeight)
                         options:NSStringDrawingUsesLineFragmentOrigin
                      attributes:lineAttributes];
+    if (icon > 0) {
+        _routeIconRect = NSMakeRect(lineX + lineWidth - icon + SZFHeaderRouteGap,
+                                    y + titleHeight + floor((subtitleHeight - SZFHeaderRouteIcon) / 2),
+                                    icon - SZFHeaderRouteGap, SZFHeaderRouteIcon);
+        if (SZFriendsCarriedGlyphs(self.route).count)
+            SZFriendsDrawCarriedIcons(self.route, _routeIconRect.origin, SZFHeaderRouteIcon, SZFHeaderCarriedGap,
+                                      appearance);
+        else
+            SZFriendsDrawRouteIcon(SZFriendsRouteGlyph(self.route), _routeIconRect,
+                                   SZFriendsRouteIconColor(appearance, self.route, SZFriendsRouteGlyph(self.route)));
+    }
 }
 
 @end

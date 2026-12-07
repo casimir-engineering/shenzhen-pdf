@@ -55,12 +55,12 @@ impl SnapshotBuilder {
         let moving = matches!(item.state(), TransferState::Sending | TransferState::Receiving);
         let done = if moving { item.bytes_done } else { (fraction * size as f64).round() as u64 }.min(size);
 
-        // What carried it: the helper's counts, or else the one route the transfer is on.
+        // What carried it: the helper's counts, or else the one route the transfer is on. Only the counts say a route
+        // is in use (drawn in its colour): a route that moved nothing yet stays grey.
         let mut carried: Vec<(RouteMethod, u64)> = item.route_bytes.clone();
         let mut active: Vec<RouteMethod> = item.active_routes.clone();
         if carried.is_empty() && item.transfer_route != RouteMethod::None {
             carried.push((item.transfer_route, 1));
-            active = vec![item.transfer_route];
         }
         if finishing {
             active.clear();
@@ -95,7 +95,7 @@ impl SnapshotBuilder {
             let done_label = s.size_label(done);
             let amount =
                 s.text_with("transfer.amount", &[("done", &done_label), ("size", &size_label), ("percent", &percent)]);
-            if item.bytes_per_second > 0.0 {
+            if item.bytes_per_second > 0.0 && !item.waiting {
                 let rate = s.text_with("transfer.rate", &[("size", &s.size_label(item.bytes_per_second as u64))]);
                 s.text_with("transfer.amount.rate", &[("amount", &amount), ("rate", &rate)])
             } else {
@@ -104,6 +104,8 @@ impl SnapshotBuilder {
         };
         let left = if finishing {
             Some(s.text("transfer.finishing"))
+        } else if moving && item.waiting {
+            Some(s.text("transfer.waiting"))
         } else if item.seconds_left > 0.0 && done < size {
             Some(time_left(s, item.seconds_left))
         } else {

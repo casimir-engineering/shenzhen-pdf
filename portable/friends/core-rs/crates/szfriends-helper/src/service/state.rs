@@ -31,6 +31,8 @@ impl State {
         // Links are made for the Friends host's pages, so only a helper that checks in offers them.
         if online.is_some() {
             capabilities.push("links".to_owned());
+            // It reaches friends over the Internet: its words say "online" where they would say only "nearby".
+            capabilities.push("online".to_owned());
         }
         let fast_transfers =
             fast_setting && !(test_home && std::env::var_os(ENV_TEST_FAST_TRANSFERS).is_some_and(|v| v == "0"));
@@ -42,11 +44,19 @@ impl State {
         if fast_transfers && lanes && boost.available() {
             session_capabilities |= szfriends_core::wire::consts::CAPABILITY_DIRECT_WIFI_BOOST;
         }
+        // ADR 0028 § 4: Friends protocol 3, where this helper takes QUIC beside TCP (none in a test home playing a
+        // released helper).
+        if fast_transfers && crate::nearby::quic::enabled(test_home) {
+            session_capabilities |= szfriends_core::wire::consts::CAPABILITY_PROTOCOL_3;
+        }
         if switched_off(ENV_TEST_AES_LANES) {
             session_capabilities &= !szfriends_core::wire::consts::CAPABILITY_AES_LANES;
         }
         if switched_off(ENV_TEST_AES_SESSION) {
             session_capabilities &= !szfriends_core::wire::consts::CAPABILITY_AES_SESSION;
+        }
+        if switched_off(ENV_TEST_PIECE_ASKS) {
+            session_capabilities &= !szfriends_core::wire::consts::CAPABILITY_PIECE_ASKS;
         }
         if switched_off(ENV_TEST_COMPRESSED_PARTS) {
             use szfriends_core::wire::consts::{CAPABILITY_COMPRESSED_PARTS, CAPABILITY_LZ4_PARTS};
@@ -78,6 +88,8 @@ impl State {
             session_capabilities,
             lanes,
             boost,
+            cellular: Default::default(),
+            routes: Default::default(),
             route_rates: if test_home {
                 route_rates(&std::env::var(ENV_TEST_ROUTE_RATES).unwrap_or_default())
             } else {
@@ -99,14 +111,23 @@ impl State {
             pulls: pulls::PullArea::default(),
             notify,
             shown_files: Default::default(),
+            thumbnails: Default::default(),
             dirty: false,
             views_at: None,
+            moving_shown: Vec::new(),
+            carrying_shown: Vec::new(),
+            path_meter: Default::default(),
+            waiting_shown: Vec::new(),
+            gates: Default::default(),
+            idle: Default::default(),
             stopped: None,
         }
     }
 
     /// Marks the views for an update after the current input.
+    #[track_caller]
     pub fn changed(&mut self) {
+        self.idle.dirty(std::panic::Location::caller());
         self.dirty = true;
     }
 
@@ -151,12 +172,23 @@ impl State {
             // Before sleep, received bytes are made durable at a verified offset; sessions end with the network.
             SystemEvent::Sleep => {
                 let _ = self.store.flush_progress();
+                crate::events::sleep_flushed(); // a Mac holds its sleep until now (events.rs)
             }
             SystemEvent::Wake | SystemEvent::NetworkChanged => {
+                if event == SystemEvent::NetworkChanged {
+                    crate::log!("network changed: local status read again, LAN restarted, routes raced again");
+                }
+                self.routes.network_changed();
                 if let Some(online) = &self.online {
                     online.network_changed();
                 }
-                self.restart_nearby_after_wake();
+                // After wake everything is looked for again; a network change moves the LAN only: Bluetooth does
+                // not ride the network, and restarting it would end its links (a transfer's fallback when Wi-Fi goes).
+                if event == SystemEvent::Wake {
+                    self.restart_nearby_after_wake();
+                } else {
+                    self.restart_lan_after_network_move();
+                }
             }
         }
     }

@@ -177,7 +177,7 @@ MAC_SWIFT_OBJ := $(MAC_APP_OBJ_DIR)/mac/SPDFMacVoiceTranscriber.swift.o
 MAC_SWIFT_LIB_DIRS = -L"$$(xcrun --show-sdk-path)/usr/lib/swift" \
 	-L"$$(dirname "$$(xcrun --find swiftc)")/../lib/swift/macosx"
 MAC_SWIFT_LINK = $(MAC_SWIFT_OBJ) $(MAC_SWIFT_LIB_DIRS) -Wl,-rpath,/usr/lib/swift -weak_framework Speech
-MAC_VERSION ?= 26.12.4
+MAC_VERSION ?= 26.12.8
 MAC_BUILD ?= 1
 # The release this app is, as people see it and the updater compares it (mac/Info.plist SZFReleaseTag, which
 # cut-release.sh sets). MAC_BUILD alone is not it: Friends changes raise MAC_BUILD between releases.
@@ -1201,6 +1201,10 @@ $(BUILD)/friends-app/%.o: mac/friends/%.mm $(MAC_FRIENDS_ADAPTER_HDRS) $(MAC_HDR
 # helper compares it with its own SZFriendsBuildNumber to decide on a handover (PROTOCOL.md § Lifecycle), so the two
 # must be the same number, and one that only increases from release to release (MAC_BUILD alone restarts at 1).
 #
+# The helper is the Rust one (ADR 0028 stage 1d). It reads its build from the stamp compiled into it, not from the
+# Info.plist, so the bundle check also runs it with --version and requires that stamp to be this CFBundleVersion
+# (rust-bundle.mk's friends_helper_rust_check).
+#
 # The animal set ships once, in the app's Resources/Friends/animals/, where the views' +[SZFriendsAnimalSet
 # bundledSet] looks; the embedded helper drops its own copy and finds the app's (friends/avatars/SZFriendsAnimalSet.m).
 # The standalone helper bundle keeps its copy for the helper's own tests.
@@ -1243,6 +1247,7 @@ test "$$(ls -A "$(MAC_FRIENDS_RESOURCES)/animals/svg")" = "$$(printf '%s\n' $(no
 test "$$(ls -A "$(MAC_FRIENDS_RESOURCES)/animals/pdf")" = "$$(printf '%s\n' $(notdir $(MAC_FRIENDS_ANIMAL_PDFS)))"
 cmp $(MAC_FRIENDS_ACKNOWLEDGEMENTS) "$(MAC_FRIENDS_RESOURCES)/Acknowledgements.txt"
 cmp $(MAC_FRIENDS_ACKNOWLEDGEMENTS) "$(MAC_FRIENDS_HELPER_APP)/Contents/Resources/Acknowledgements.txt"
+$(call friends_helper_rust_check,$(MAC_FRIENDS_HELPER_APP))
 nm -gU "$(MAC_BIN)" | grep -qF '_OBJC_CLASS_$$_SZFriendsDropdownController'
 release/verify-mac-artifact.sh --friends-usage-keys "$(MAC_APP)"
 endef

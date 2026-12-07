@@ -142,12 +142,16 @@ pub struct ChannelConfig {
     /// The route's efficient write size; the bytes handed to the link stay under four times it (at least 4 KiB), so
     /// a message queued now can still overtake file chunks.
     pub preferred_write_size: usize,
-    /// While [`SecureChannel::set_liveness`] asks for it: PING after this long without sending anything.
+    /// While [`SecureChannel::set_liveness`] asks for it: PING after this long without sending anything, or after
+    /// `keepalive_idle` once nothing but PINGs went either way for that long and nothing is watched or queued.
     pub keepalive: Duration,
+    pub keepalive_idle: Duration,
     /// While [`SecureChannel::set_liveness`] watches: close after hearing nothing this long; on a session whose
-    /// initiator declared Bluetooth, `silence_bluetooth`.
+    /// initiator declared Bluetooth, `silence_bluetooth`; on a fast session over the LAN or direct Wi-Fi,
+    /// `silence_fast`.
     pub silence: Duration,
     pub silence_bluetooth: Duration,
+    pub silence_fast: Duration,
     /// The handshake's capability bits this side sets (`szfriends_wire::consts::CAPABILITY_*`): fast transfers, unless
     /// the helper switches them off (ADR 0018 § 1; a test home plays a peer without them).
     pub capabilities: u32,
@@ -168,8 +172,10 @@ impl Default for ChannelConfig {
             refusal_delay: Duration::from_millis(consts::REFUSAL_DELAY_MILLISECONDS),
             preferred_write_size: 65_536,
             keepalive: Duration::from_millis(consts::KEEPALIVE_MILLISECONDS),
+            keepalive_idle: Duration::from_millis(consts::KEEPALIVE_IDLE_MILLISECONDS),
             silence: Duration::from_millis(consts::SILENCE_MILLISECONDS),
             silence_bluetooth: Duration::from_millis(consts::SILENCE_BLUETOOTH_MILLISECONDS),
+            silence_fast: Duration::from_millis(consts::SILENCE_FAST_MILLISECONDS),
             capabilities: consts::CAPABILITY_FAST_TRANSFERS,
             crypto_batches: true,
             minor_max: consts::SESSION_MINOR,
@@ -208,10 +214,10 @@ pub type PublicProfile = Fields;
 /// Time since an arbitrary origin that keeps counting while the device sleeps: `CLOCK_BOOTTIME` on Linux and
 /// Android, `CLOCK_MONOTONIC` on Apple systems (which counts sleep there), the performance counter on Windows.
 /// The capability bits this build sets in its handshakes (ADR 0018 § 1): none without fast transfers; with them, bit 0,
-/// bit 8 (Friends protocol 2, ADR 0024), bits 1 and 7 where this processor has hardware AES (§ 9.2), bit 3, pieces
+/// bit 8 (Friends protocol 2, ADR 0024), bit 9 (piece asks in pulls, § 9.6), bits 1 and 7 where this processor has hardware AES (§ 9.2), bit 3, pieces
 /// (§ 3), and the compressed parts it reads (§ 9.4): bit 2 (zstd) and bit 4 (LZ4), or bit 4 alone on Android. A test home plays a peer without AES lanes, AES
 /// sessions or compression with `SZFRIENDS_TEST_AES_LANES=0`, `SZFRIENDS_TEST_AES_SESSION=0` or
-/// `SZFRIENDS_TEST_COMPRESSED_PARTS=0`: the helper and the interop peer read them and clear those bits in
+/// `SZFRIENDS_TEST_COMPRESSED_PARTS=0`, and a holder from before piece asks with `SZFRIENDS_TEST_PIECE_ASKS=0`: the helper and the interop peer read them and clear those bits in
 /// [`ChannelConfig::capabilities`].
 pub fn local_capabilities(fast_transfers: bool) -> u32 {
     if !fast_transfers {
@@ -220,6 +226,8 @@ pub fn local_capabilities(fast_transfers: bool) -> u32 {
     let mut bits = consts::CAPABILITY_FAST_TRANSFERS
         | consts::CAPABILITY_PIECES
         | consts::CAPABILITY_PROTOCOL_2
+        | consts::CAPABILITY_PIECE_ASKS
+        | consts::CAPABILITY_ALL_ROUTES
         | crate::transfer::compress::capabilities();
     if szfriends_crypto::noise::hardware_aes() {
         bits |= consts::CAPABILITY_AES_LANES | consts::CAPABILITY_AES_SESSION;

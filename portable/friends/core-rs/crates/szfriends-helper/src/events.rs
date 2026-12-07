@@ -2,6 +2,8 @@
 //! before sleep the service pauses transfers at a verified offset; on wake or a network change it announces,
 //! browses and races routes again and resumes. Windows: `PowerRegisterSuspendResumeNotification`,
 //! `NotifyIpInterfaceChange` and `NotifyUnicastIpAddressChange`. Linux: logind's `PrepareForSleep` and rtnetlink.
+//! macOS: `IORegisterForSystemPower` and `nw_path_monitor`, as the Objective-C helper (Objective-C glue in
+//! `szfriends-helper-sys`).
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,6 +25,32 @@ pub enum SystemEvent {
 
 /// How long a burst of network changes must be quiet before it is reported once.
 const NETWORK_QUIET: Duration = Duration::from_millis(300);
+
+/// How long a Mac's sleep waits for the service to make received bytes durable (SZFriendsWakeMonitor): the system
+/// waits for the power callback to return, and allows it 30 s at most.
+#[cfg(target_os = "macos")]
+const SLEEP_HOLD: Duration = Duration::from_secs(5);
+
+/// How many times the service flushed for a sleep, and the wake-up for whoever holds the sleep until it did.
+static FLUSHED: Mutex<u64> = Mutex::new(0);
+static FLUSHED_CHANGED: Condvar = Condvar::new();
+
+/// The service made received bytes durable after [`SystemEvent::Sleep`]: a held sleep may go on.
+pub fn sleep_flushed() {
+    *FLUSHED.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    FLUSHED_CHANGED.notify_all();
+}
+
+/// Sends [`SystemEvent::Sleep`] and waits until the service flushed after it, at most `hold`; whether it did.
+#[cfg(target_os = "macos")]
+fn sleep_after_flush(send: &impl Fn(SystemEvent), hold: Duration) -> bool {
+    let before = *FLUSHED.lock().unwrap_or_else(|e| e.into_inner());
+    send(SystemEvent::Sleep);
+    let flushed = FLUSHED.lock().unwrap_or_else(|e| e.into_inner());
+    let (flushed, _) =
+        FLUSHED_CHANGED.wait_timeout_while(flushed, hold, |count| *count == before).unwrap_or_else(|e| e.into_inner());
+    *flushed != before
+}
 
 /// Turns bursts of network notifications into one event after they settle. The last change of a burst is never
 /// lost: the report goes out after the quiet period that follows it.
@@ -75,6 +103,10 @@ pub struct Watchers {
     _power: Option<szfriends_helper_sys::events::PowerWatch>,
     #[cfg(windows)]
     _network: Option<szfriends_helper_sys::events::NetworkWatch>,
+    #[cfg(target_os = "macos")]
+    _power: Option<szfriends_helper_sys::macos::events::Watch>,
+    #[cfg(target_os = "macos")]
+    _network: Option<szfriends_helper_sys::macos::events::Watch>,
 }
 
 /// Starts watching; each event goes to the lifecycle, which hands it to the service.
@@ -136,7 +168,38 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use szfriends_helper_sys::macos::events::{watch_network, watch_power, Event};
+
+    use super::{sleep_after_flush, Debouncer, SystemEvent, Watchers, SLEEP_HOLD};
+    use crate::log;
+
+    pub fn start(send: impl Fn(SystemEvent) + Send + Sync + Clone + 'static, network: Debouncer) -> Watchers {
+        // Before sleep the system waits for this callback: it returns once the service flushed, or after SLEEP_HOLD.
+        let power = watch_power(move |event| match event {
+            Event::WillSleep => {
+                let started = std::time::Instant::now();
+                if sleep_after_flush(&send, SLEEP_HOLD) {
+                    log!("sleep: transfers saved in {} ms", started.elapsed().as_millis());
+                } else {
+                    log!("sleep: the service did not save transfers within {} s", SLEEP_HOLD.as_secs());
+                }
+            }
+            _ => send(SystemEvent::Wake),
+        });
+        let network = watch_network(move |_| network.changed());
+        if let Err(error) = &power {
+            log!("sleep and wake events unavailable: {error}");
+        }
+        if let Err(error) = &network {
+            log!("network events unavailable: {error}");
+        }
+        Watchers { _power: power.ok(), _network: network.ok() }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod platform {
     use super::{Debouncer, SystemEvent, Watchers};
 

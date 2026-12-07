@@ -1,7 +1,7 @@
 //! What a session runs over: a TCP connection the core opened or accepted itself, or a byte stream the platform owns
 //! (a Bluetooth L2CAP channel, a phone's own network connection), whose bytes cross into the core through channels,
-//! or a data channel online opened to a friend. Either way the session sees an ordered byte stream (ADR 0001: the
-//! same Noise sessions on every route).
+//! or a data channel online opened to a friend, or one QUIC stream on LAN and direct Wi-Fi (ADR 0028 § 2). Either way
+//! the session sees an ordered byte stream (ADR 0001: the same Noise sessions on every route).
 
 use std::net::TcpStream;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -51,6 +51,37 @@ impl PlatformStream {
     }
 }
 
+/// Counts the datagrams a session's iroh connection received.
+#[derive(Clone)]
+pub struct RxWatch(pub std::sync::Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl std::fmt::Debug for RxWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RxWatch")
+    }
+}
+
+/// Reads every path an iroh session's connection has now: the peer's address on it (`None` on the relay) and the bytes
+/// it carried so far.
+#[derive(Clone)]
+pub struct PathsWatch(pub std::sync::Arc<dyn Fn() -> Vec<(Option<std::net::SocketAddr>, u64)> + Send + Sync>);
+
+impl std::fmt::Debug for PathsWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PathsWatch")
+    }
+}
+
+/// Reads the peer's address on the path a session's connection takes now.
+#[derive(Clone)]
+pub struct PathWatch(pub std::sync::Arc<dyn Fn() -> Option<std::net::SocketAddr> + Send + Sync>);
+
+impl std::fmt::Debug for PathWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PathWatch")
+    }
+}
+
 /// One session's transport.
 #[derive(Debug)]
 pub enum LinkStream {
@@ -59,6 +90,9 @@ pub enum LinkStream {
     /// A data channel the online driver opened.
     #[cfg(feature = "online")]
     Online(szfriends_online::transport::ChannelStream),
+    /// One bidirectional stream of an iroh connection (Friends protocol 3, ADR 0028).
+    #[cfg(feature = "quic")]
+    Quic(szfriends_iroh::QuicStream),
 }
 
 impl LinkStream {
@@ -67,6 +101,62 @@ impl LinkStream {
         match self {
             #[cfg(unix)]
             Self::Tcp(stream) => Some(std::os::fd::AsRawFd::as_raw_fd(stream)),
+            _ => None,
+        }
+    }
+
+    /// The iroh endpoint id the peer of an iroh connection proved.
+    pub fn iroh_peer(&self) -> Option<[u8; 32]> {
+        match self {
+            #[cfg(feature = "quic")]
+            Self::Quic(stream) => Some(stream.remote_id()),
+            _ => None,
+        }
+    }
+
+    /// What reads the peer's address on the direct path an iroh connection or a data channel takes now (`None` over a
+    /// relay), for whether that path goes into this side's VPN (`service/routes/local.rs`).
+    pub fn path_watch(&self) -> Option<PathWatch> {
+        match self {
+            #[cfg(feature = "online")]
+            Self::Online(stream) => Some(PathWatch(std::sync::Arc::new(stream.writer.remote_watcher()))),
+            #[cfg(feature = "quic")]
+            Self::Quic(stream) => {
+                let via = stream.watcher();
+                Some(PathWatch(std::sync::Arc::new(move || match via() {
+                    Some(szfriends_iroh::Via::Direct(address)) => Some(address),
+                    _ => None,
+                })))
+            }
+            _ => None,
+        }
+    }
+
+    /// What reads every path of an iroh connection and the bytes each carried, for the routes drawn.
+    pub fn paths_watch(&self) -> Option<PathsWatch> {
+        match self {
+            #[cfg(feature = "quic")]
+            Self::Quic(stream) => Some(PathsWatch(std::sync::Arc::new(stream.paths_watcher()))),
+            _ => None,
+        }
+    }
+
+    /// What counts the datagrams an iroh connection received, for probing a session the peer may have lost.
+    pub fn rx_watch(&self) -> Option<RxWatch> {
+        match self {
+            #[cfg(feature = "quic")]
+            Self::Quic(stream) => Some(RxWatch(std::sync::Arc::new(stream.received()))),
+            _ => None,
+        }
+    }
+
+    /// The IP transport carrying the session, for the log ("LAN over QUIC"); `None` for a platform's stream or a data
+    /// channel, which their route already names.
+    pub fn transport(&self) -> Option<&'static str> {
+        match self {
+            Self::Tcp(_) => Some("TCP"),
+            #[cfg(feature = "quic")]
+            Self::Quic(_) => Some("iroh"),
             _ => None,
         }
     }

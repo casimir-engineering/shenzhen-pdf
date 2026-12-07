@@ -18,6 +18,7 @@ use szfriends_core::store::{unix_now, Person, Relation};
 use szfriends_core::sync::friend_device_tag_secret;
 use szfriends_core::wire::RouteMethod;
 
+use super::phone_dials::Dialed;
 use super::Purpose;
 use crate::service::{hex, unhex, State};
 
@@ -37,6 +38,15 @@ impl State {
         let Some(root) = person.identity_key.filter(|_| person.relation == Relation::Friend) else { return Vec::new() };
         let records = devices::devices_of_root(self.store.connection(), &root).unwrap_or_default();
         records.into_iter().filter(|d| !d.is_root && d.state == DeviceState::Authorized).collect()
+    }
+
+    /// The name the matcher gives one computer of a friend: the conversation for their first, as its tags are the
+    /// person's; "fdev-…" for each other one.
+    pub(crate) fn friend_computer_name(&self, person: &Person, device: &[u8; 32]) -> String {
+        if person.identity_key.as_ref() == Some(device) {
+            return person.conversation_id.clone();
+        }
+        format!("{FRIEND_DEVICE_PREFIX}{}-{}", hex(device), person.conversation_id)
     }
 
     /// The matcher's entries for friends' other computers.
@@ -83,7 +93,7 @@ impl State {
         if !self.may_dial(&conversation) {
             return true;
         }
-        let attempts = self.nearby.racer.attempts(candidate, self.nearby.merger.matcher(), unix_now());
+        let attempts = self.usable_attempts(candidate, unix_now());
         for attempt in attempts {
             if !should_start(&attempt, RouteMethod::None) {
                 continue;
@@ -93,7 +103,8 @@ impl State {
             };
             let mut plan = self.plan(&attempt.sighting, Purpose::Friend, options);
             plan.conversation = Some(conversation.clone());
-            self.dial(plan, attempt.delay);
+            let delay = self.bluetooth_dial_delay(attempt.sighting.method, Dialed::Device(&device), attempt.delay);
+            self.dial(plan, delay);
         }
         true
     }

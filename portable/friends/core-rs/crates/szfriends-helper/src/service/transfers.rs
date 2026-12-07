@@ -171,7 +171,14 @@ impl State {
 
     /// This person (or their auto-accept) takes a friend's offer.
     pub fn accept_offer(&mut self, transfer_id: &str, automatically: bool) -> bool {
-        let Ok(Some(record)) = self.store.transfer(transfer_id) else { return false };
+        // An offer that reached another of our computers shows here through sync with the same Accept; taken here,
+        // it becomes this computer's offer and the friend sends the file to this one.
+        let record = match self.store.transfer(transfer_id) {
+            Ok(Some(record)) => Some(record),
+            Ok(None) => self.store.adopt_synced_offer(transfer_id).ok(),
+            Err(_) => None,
+        };
+        let Some(record) = record else { return false };
         if self.store.accept_transfer(transfer_id).is_err() {
             return false;
         }
@@ -344,7 +351,11 @@ impl State {
             if self.sessions.for_transfer(conversation, &record.transfer_id) != Some(id) {
                 continue;
             }
-            if self.finishing.contains_key(&record.transfer_id) || self.resume_blocks(id, &record) {
+            // Already resumed here (a session that took over is asked again when the one it replaced ends).
+            let receiving = self.sessions.map.get(&id).is_some_and(|s| {
+                s.receivers.contains_key(&record.transfer_id) || s.block_receivers.contains(&record.transfer_id)
+            });
+            if receiving || self.finishing.contains_key(&record.transfer_id) || self.resume_blocks(id, &record) {
                 continue;
             }
             let offer = unhex(&record.transfer_id).unwrap_or_default();
@@ -424,7 +435,7 @@ impl State {
                         return;
                     }
                     let Some(frame) = outgoing.sender.chunk_frame(&outgoing.buffer) else { return };
-                    super::meter::count(&self.meter, &frame, session.meta.race_route(&session.channel));
+                    super::meter::count(&self.meter, &frame, session.meta.race_route(&session.channel), id, true);
                     session.channel.send_frame(&frame, now);
                     continue;
                 }

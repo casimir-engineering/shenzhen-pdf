@@ -18,7 +18,9 @@
 //! Nothing here starts before the service asks (`activate`, or launch once the person was asked), so no prompt or
 //! firewall dialog ever appears before Friends is opened.
 
+pub mod around;
 pub mod bluetooth;
+pub mod cellular;
 #[cfg(all(target_os = "linux", feature = "bluetooth"))]
 pub mod bluez;
 pub mod direct_wifi;
@@ -31,7 +33,10 @@ pub mod lan;
 pub mod listeners;
 #[cfg(target_os = "linux")]
 pub mod mdns;
+pub mod netinfo;
 pub mod platform;
+pub mod platform_status;
+pub mod quic;
 pub mod radio;
 pub mod registry;
 pub mod stream;
@@ -51,6 +56,14 @@ use szfriends_core::wire::RouteMethod;
 pub const ENV_TEST_NETWORK: &str = "SZFRIENDS_TEST_LOOPBACK";
 /// A test service type for the system's DNS-SD on loopback (`$SZFRIENDS_TEST_SERVICE_TYPE`, in a test home only).
 pub const ENV_TEST_SERVICE_TYPE: &str = "SZFRIENDS_TEST_SERVICE_TYPE";
+/// A Mac's test home on this Mac's own Bonjour, AWDL and Bluetooth: "lan", "bluetooth" or both. The network only
+/// under a test service type ([`ENV_TEST_SERVICE_TYPE`]), so no real Friends sees the entries.
+pub const ENV_TEST_REAL_NEARBY: &str = "SZFRIENDS_TEST_REAL_NEARBY";
+/// With [`ENV_TEST_REAL_NEARBY`] containing "lan" and no test service type: `1` puts the test home on the real service
+/// type, so it meets a phone's test build (which has no test type). Device checks only: it also sees the person's own
+/// helper's entries, which it must never be asked to dial.
+#[cfg(target_os = "macos")]
+pub const ENV_TEST_REAL_SERVICE_TYPE: &str = "SZFRIENDS_TEST_REAL_SERVICE_TYPE";
 /// Whether a test home on the test network accepts connections (`$SZFRIENDS_TEST_INBOUND`): `blocked` never, as a
 /// computer whose firewall admits nothing (`public`: as one on a public network with Friends' rule); `firewall` as this computer's firewall decides (Windows), still on loopback
 /// only when it admits. Unset: on loopback. Read again before every hidden listener and every set-up.
@@ -153,32 +166,63 @@ pub trait Adapter: Send {
 pub fn adapters(state_dir: &Path, test_home: bool, sink: std::sync::Arc<Sink>) -> Vec<Box<dyn Adapter>> {
     let env = |key: &str| std::env::var_os(key);
     let mut adapters: Vec<Box<dyn Adapter>> = Vec::new();
+    // Friends protocol 3: the iroh endpoint, before any entry advertises its port. A test home takes 127.0.0.1 only,
+    // unless it checks the real network.
+    if quic::enabled(test_home) {
+        let loopback = test_home && env(ENV_TEST_REAL_NEARBY).is_none();
+        // A test build's network conditions act on the endpoint's datagrams from its first one.
+        #[cfg(feature = "netsim")]
+        crate::netsim::install();
+        quic::start(state_dir, loopback, sink.clone());
+    }
     if test_home {
+        let quic = quic::enabled(true);
         if let Some(directory) = env(ENV_TEST_NETWORK).map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
             let backend = registry::Registry::new(directory);
             let state_dir = state_dir.to_path_buf();
-            let lan = lan::LanAdapter::new(Box::new(backend), lan::Binding::Loopback, sink.clone());
+            let lan = lan::LanAdapter::new(Box::new(backend), lan::Binding::Loopback, sink.clone()).with_quic(quic);
             adapters.push(Box::new(lan.with_rebind(Box::new(move || test_binding(&state_dir)))));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(wanted) = std::env::var(ENV_TEST_REAL_NEARBY) {
+            crate::macos::nearby::install(quic);
+            let service_type = std::env::var(ENV_TEST_SERVICE_TYPE).ok();
+            let service_type = service_type.filter(|t| szfriends_core::nearby::is_test_service_type(t)).or_else(|| {
+                // A device check against a phone, which advertises only the real type: asked for by name.
+                (std::env::var_os(ENV_TEST_REAL_SERVICE_TYPE).is_some_and(|v| v == "1"))
+                    .then(|| szfriends_core::nearby::SERVICE_TYPE.to_string())
+            });
+            if let (true, Some(service_type), Some(discovery)) =
+                (wanted.contains("lan"), service_type, platform::installed())
+            {
+                let backend = platform::PlatformDnsSd::new(discovery, &service_type, Some(sink.clone()));
+                adapters.push(Box::new(lan::LanAdapter::new(Box::new(backend), lan::Binding::Platform, sink.clone())));
+            }
+            if let Some(radio) = platform::radio().filter(|_| wanted.contains("bluetooth")) {
+                adapters.push(Box::new(bluetooth::BluetoothAdapter::new(radio, sink.clone())));
+            }
         }
         #[cfg(target_os = "macos")]
         if let Ok(service_type) = std::env::var(ENV_TEST_SERVICE_TYPE) {
             if szfriends_core::nearby::is_test_service_type(&service_type) && adapters.is_empty() {
                 let backend = dns_sd_cli::DnsSdCli::new(&service_type);
-                adapters.push(Box::new(lan::LanAdapter::new(Box::new(backend), lan::Binding::Loopback, sink.clone())));
+                let lan = lan::LanAdapter::new(Box::new(backend), lan::Binding::Loopback, sink.clone());
+                adapters.push(Box::new(lan.with_quic(quic)));
             }
         }
         #[cfg(target_os = "linux")]
         if let Ok(service_type) = std::env::var(ENV_TEST_SERVICE_TYPE) {
             if szfriends_core::nearby::is_test_service_type(&service_type) && adapters.is_empty() {
                 let backend = mdns::Mdns::new(&service_type, mdns::Interfaces::Loopback);
-                adapters.push(Box::new(lan::LanAdapter::new(Box::new(backend), lan::Binding::Loopback, sink.clone())));
+                let lan = lan::LanAdapter::new(Box::new(backend), lan::Binding::Loopback, sink.clone());
+                adapters.push(Box::new(lan.with_quic(quic)));
             }
         }
         #[cfg(windows)]
         if let Ok(service_type) = std::env::var(ENV_TEST_SERVICE_TYPE) {
             if szfriends_core::nearby::is_test_service_type(&service_type) && adapters.is_empty() {
                 let backend = windows_dnssd::WindowsDnsSd::new(&service_type);
-                let lan = lan::LanAdapter::new(Box::new(backend), lan::Binding::Nowhere, sink.clone());
+                let lan = lan::LanAdapter::new(Box::new(backend), lan::Binding::Nowhere, sink.clone()).with_quic(quic);
                 adapters.push(Box::new(lan.with_rebind(firewall::rebind(state_dir))));
             }
         }
@@ -196,15 +240,18 @@ pub fn adapters(state_dir: &Path, test_home: bool, sink: std::sync::Arc<Sink>) -
         return adapters;
     }
     let _ = (state_dir, &sink);
-    // Phones: the app's own DNS-SD (NsdManager, Apple's DNS-SD), installed by the app before the core starts.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // A Mac: Network.framework and CoreBluetooth, as an iPhone's app (`macos::nearby`).
+    #[cfg(target_os = "macos")]
+    crate::macos::nearby::install(quic::enabled(false));
+    // Phones and Macs: the app's own DNS-SD (NsdManager, Apple's DNS-SD), installed by the app before the core starts.
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     if let Some(discovery) = platform::installed() {
         let binding = if discovery.owns_connections() { lan::Binding::Platform } else { lan::Binding::Network };
         let backend = platform::PlatformDnsSd::new(discovery, szfriends_core::nearby::SERVICE_TYPE, Some(sink.clone()));
         adapters.push(Box::new(lan::LanAdapter::new(Box::new(backend), binding, sink.clone())));
     }
-    // Phones: the app's own Bluetooth (CoreBluetooth, Android's BLE and L2CAP).
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // Phones and Macs: the app's own Bluetooth (CoreBluetooth, Android's BLE and L2CAP).
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     if let Some(radio) = platform::radio() {
         adapters.push(Box::new(bluetooth::BluetoothAdapter::new(radio, sink.clone())));
     }
@@ -233,6 +280,12 @@ pub fn connect_any(addresses: &[SocketAddr], timeout: std::time::Duration) -> Op
 pub fn connect_first(addresses: &[SocketAddr], timeout: std::time::Duration) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no address");
     for address in addresses {
+        // A test build's blocked route or dropped Wi-Fi (`crate::netsim`).
+        #[cfg(feature = "netsim")]
+        if let Err(error) = crate::netsim::dial(*address) {
+            last = error;
+            continue;
+        }
         match TcpStream::connect_timeout(address, timeout) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,

@@ -219,17 +219,22 @@ impl State {
         let Some(s) = self.sessions.map.get(&id) else { return };
         let meta = &s.meta;
         let side = if s.channel.is_initiator() { "we dialed" } else { "they dialed" };
-        // FRIENDS-PROTOCOL-1: remove after 2027-06-30. A peer without bit 8 is logged as Friends protocol 1.
-        let protocol = if s.channel.remote_capabilities() & szfriends_core::wire::consts::CAPABILITY_PROTOCOL_2 != 0 {
-            2
-        } else {
-            1
+        // FRIENDS-PROTOCOL-1: remove after 2027-06-30. A peer without bit 8 is logged as Friends protocol 1. The
+        // session speaks protocol 3 only when both sides set bit 10 (a helper without iroh talks protocol 2).
+        let protocol_3 = self.session_capabilities & szfriends_core::wire::consts::CAPABILITY_PROTOCOL_3 != 0;
+        let protocol = match s.channel.remote_capabilities() {
+            bits if protocol_3 && bits & szfriends_core::wire::consts::CAPABILITY_PROTOCOL_3 != 0 => 3,
+            bits if bits & szfriends_core::wire::consts::CAPABILITY_PROTOCOL_3 != 0 => 2,
+            bits if bits & szfriends_core::wire::consts::CAPABILITY_PROTOCOL_2 != 0 => 2,
+            _ => 1,
         };
         let aes = if s.channel.aes_session() { ", AES session" } else { "" };
         let head = self.head_of(id);
         let (kind, of) = if head != id { ("lane", format!("lane of #{head}, ")) } else { ("session", String::new()) };
+        // Which IP transport carries it (Friends protocol 3: QUIC beside TCP on LAN and direct Wi-Fi).
+        let over = meta.transport.map(|t| format!(" over {t}")).unwrap_or_default();
         let line = format!(
-            "{kind} up #{id} ({}, {}, {side}) {who}: {of}Friends protocol {protocol}{aes}",
+            "{kind} up #{id} ({}, {}{over}, {side}) {who}: {of}Friends protocol {protocol}{aes}",
             purpose_name(meta.purpose, who.starts_with("own device")),
             meta.race_route(&s.channel)
         );
@@ -269,7 +274,14 @@ impl State {
         };
         let conversation = self.sessions.map.get(&id).and_then(|s| s.conversation.clone()).unwrap_or_default();
         let against = current.map_or(String::new(), |c| format!(" against {}", describe(self, c)));
-        let line = format!("race friend {}: {}{against}: {outcome}", short(&conversation), describe(self, id));
+        // Another of our devices: named by its key, as the route lines name it.
+        let device =
+            self.sessions.map.get(&id).and_then(|s| s.channel.remote_identity()).filter(|_| conversation.is_empty());
+        let who = match device {
+            Some(key) => format!("own device {}", &crate::service::hex(key)[..8]),
+            None => format!("friend {}", short(&conversation)),
+        };
+        let line = format!("race {who}: {}{against}: {outcome}", describe(self, id));
         self.nearby.trace.say(&format!("race|{conversation}"), line);
     }
 
@@ -308,7 +320,10 @@ impl State {
         for transfer in ended {
             let Some(run) = self.nearby.trace.runs.remove(&(id, transfer.clone())) else { continue };
             let record = self.store.transfer(&transfer).ok().flatten();
-            let (outcome, done) = match record.as_ref().map(|r| (r.state, r.verified_bytes)) {
+            // What the receiver has of our file is what it acknowledged; the store keeps no count of it.
+            let reached = self.meter.borrow().reached(&transfer);
+            let held = |r: &szfriends_core::store::TransferRecord| if r.outgoing { reached } else { r.verified_bytes };
+            let (outcome, done) = match record.as_ref().map(|r| (r.state, held(r))) {
                 Some((TransferState::Delivered | TransferState::Received, _)) => ("finished", run.size),
                 Some((TransferState::Cancelled, done)) => ("cancelled", done),
                 Some((TransferState::Declined, done)) => ("declined", done),
@@ -343,7 +358,15 @@ impl State {
                 continue;
             }
             let record = self.store.transfer(&transfer).ok().flatten();
-            let (size, from) = record.as_ref().map_or((0, 0), |r| (r.size, r.verified_bytes));
+            // A send that resumes starts from what the receiver was known to have (the store keeps no count of it).
+            let from = |r: &szfriends_core::store::TransferRecord| {
+                if r.outgoing {
+                    self.meter.borrow().reached(&transfer)
+                } else {
+                    r.verified_bytes
+                }
+            };
+            let (size, from) = record.as_ref().map_or((0, 0), |r| (r.size, from(r)));
             let line = format!(
                 "transfer {} {} friend {} via {} #{id}: started at {from} of {size} bytes",
                 short(&transfer),

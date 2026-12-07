@@ -34,8 +34,8 @@ static NSString *SZFPrefixFittingBytes(NSString *text, NSUInteger maxBytes) {
     NSMutableArray<NSTextField *> *_names;
     NSMutableArray<NSTextField *> *_details;
     NSMutableArray<NSView *> *_dots;
-    // How each computer is connected now, under its detail: the route's icon and words, as a friend's details page
-    // shows them; hidden on rows whose route has no words (this computer, one not connected).
+    // How each computer is connected now: the route's icons on the right of the row and its words under the detail;
+    // hidden on rows whose route has no words (this computer, one not connected).
     NSMutableArray<SZFriendsFlippedView *> *_routeIcons;
     NSMutableArray<NSTextField *> *_routeLabels;
     NSMutableArray<SZFriendsActionButton *> *_removes;
@@ -137,13 +137,19 @@ static NSString *SZFPrefixFittingBytes(NSString *text, NSUInteger maxBytes) {
         NSDictionary *route = SZFDict(row, @"route");
         NSColor *routeColor = SZFriendsRouteColor(appearance, SZFStr(route, @"kind"));
         NSTextField *routeLabel = SZFriendsLabel(SZFStr(route, @"label") ?: @"", appearance.secondaryFont, routeColor);
-        SZFriendsFlippedView *routeIcon = [[SZFriendsFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 11, 11)];
+        // The route's icon, or one per method carrying data now (ADR 0027), 2 pt apart: on the right of the row, as a
+        // friend's row shows them; the words stay under the detail.
+        NSUInteger carried = SZFriendsCarriedGlyphs(route).count;
+        CGFloat iconWidth = SZFriendsCarriedIconsWidth(MAX(carried, 1), 11, 2);
+        SZFriendsFlippedView *routeIcon = [[SZFriendsFlippedView alloc] initWithFrame:NSMakeRect(0, 0, iconWidth, 11)];
         NSString *glyph = SZFriendsRouteGlyph(route);
         routeIcon.drawContents = ^(SZFriendsFlippedView *view) {
-            SZFriendsDrawRouteIcon(glyph, view.bounds, routeColor);
+            if (carried) SZFriendsDrawCarriedIcons(route, NSZeroPoint, 11, 2, appearance);
+            else SZFriendsDrawRouteIcon(glyph, view.bounds, SZFriendsRouteIconColor(appearance, route, glyph));
         };
         routeLabel.hidden = routeLabel.stringValue.length == 0;
         routeIcon.hidden = routeLabel.hidden || glyph == nil;
+        routeIcon.toolTip = routeLabel.hidden ? nil : SZFriendsRouteTip(route);
         for (NSView *view in @[ dot, name, detail, routeIcon, routeLabel ]) [self addSubview:view];
         [_names addObject:name];
         [_details addObject:detail];
@@ -263,15 +269,14 @@ static NSString *SZFPrefixFittingBytes(NSString *text, NSUInteger maxBytes) {
                                                [trailing fittingWidth]) : 0;
         // Name and detail wrap rather than truncate: a long computer name or "Not connected to this computer yet"
         // must read whole at the narrowest dropdown.
-        CGFloat textX = 16, textWidth = width - textX - (trailingWidth ? trailingWidth + 8 : 0);
+        CGFloat trailingX = width - (trailingWidth ? trailingWidth + 8 : 0);
+        CGFloat iconWidth = _routeIcons[i].hidden ? 0 : NSWidth(_routeIcons[i].frame);
+        CGFloat textX = 16, textWidth = trailingX - textX - (iconWidth ? iconWidth + 8 : 0);
         _dots[i].frame = NSMakeRect(2, y + 5, 8, 8);
+        if (iconWidth) _routeIcons[i].frame = NSMakeRect(trailingX - iconWidth, y + 4, iconWidth, 11);
         CGFloat bottom = SZFriendsPlace(_names[i], textX, y, textWidth);
         bottom = SZFriendsPlace(_details[i], textX, bottom + 1, textWidth);
-        if (!_routeLabels[i].hidden) {
-            CGFloat icon = _routeIcons[i].hidden ? 0 : 15;
-            _routeIcons[i].frame = NSMakeRect(textX, bottom + 3, 11, 11);
-            bottom = SZFriendsPlace(_routeLabels[i], textX + icon, bottom + 1, textWidth - icon);
-        }
+        if (!_routeLabels[i].hidden) bottom = SZFriendsPlace(_routeLabels[i], textX, bottom + 1, textWidth);
         if (trailing) {
             CGFloat height = trailing.style == SZFriendsButtonStyleLink ? 20 : 24;
             trailing.frame = NSMakeRect(width - trailingWidth, y + floor((bottom - y - height) / 2), trailingWidth,

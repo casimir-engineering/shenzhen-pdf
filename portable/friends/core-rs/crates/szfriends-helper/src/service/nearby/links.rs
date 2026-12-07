@@ -38,6 +38,10 @@ pub enum Purpose {
 /// What the service tracks of one session beside its channel (`SZFriendsPeerLink`).
 #[derive(Clone, Debug, Default)]
 pub struct LinkMeta {
+    /// Over iroh (Friends protocol 3): the endpoint id the connection's peer proved, and whether it was checked against
+    /// the one bound to the identity the session authenticated (`routes::status`).
+    pub iroh_peer: Option<[u8; 32]>,
+    pub iroh_checked: bool,
     pub purpose: Purpose,
     pub dialed_route: RouteMethod,
     pub endpoint: Option<(Method, String)>,
@@ -86,6 +90,21 @@ pub struct LinkMeta {
     /// Its TCP socket, while the link runs, and the kernel's counters last read (`tcp_health.rs`).
     pub tcp_fd: Option<i32>,
     pub tcp_counters: Option<super::super::tcp_health::Counters>,
+    /// The IP transport under it ("TCP", "iroh"), for the log; `None` on Bluetooth and data channels.
+    pub transport: Option<&'static str>,
+    /// The peer's address on the direct path an iroh session or a data channel takes now.
+    pub iroh_path: Option<crate::nearby::stream::PathWatch>,
+    /// Every path of its iroh connection and the bytes each carried (`path_meter.rs`).
+    pub iroh_paths: Option<crate::nearby::stream::PathsWatch>,
+    /// What counts the datagrams its iroh connection received (`repeated.rs`, probing a session the peer lost).
+    pub iroh_rx: Option<crate::nearby::stream::RxWatch>,
+    /// The datagrams its iroh connection had received when the silence watch last looked (`sessions.rs`).
+    pub iroh_rx_seen: Option<u64>,
+    /// A probe under way: when we sent it and the datagrams received by then.
+    pub liveness_probe: Option<(std::time::Instant, u64)>,
+    /// A first session the peer left (it restarted: no answer to a probe, `repeated.rs`) while its group has other live
+    /// links: the one that carries on asks again for what this side was receiving (`lanes.rs`).
+    pub peer_left: bool,
 }
 
 impl LinkMeta {
@@ -219,6 +238,7 @@ impl State {
         if self.direct_wifi_refuses(id) {
             return self.close_under_rule(id); // the owner's rule (direct_wifi.rs)
         }
+        self.note_phone_dials(id); // whether a phone may be left to dial over Bluetooth (phone_dials.rs)
         let session = self.sessions.map.get(&id).expect("looked up");
         let (initiator, pattern) = (session.channel.is_initiator(), session.channel.pattern());
         let meta = session.meta.clone();
@@ -311,9 +331,21 @@ impl State {
             }
             Some(known) if known == presented => false,
             Some(_) => {
-                if !person.key_change_pending {
+                // Their identity certified the new key: kept for review, so accept_key_change can make it the one we
+                // dial. Without a certificate that names them, only marked: continuing keeps the key we know.
+                let certificate =
+                    self.sessions.map.get(&id).and_then(|s| s.channel.remote_certificate().map(<[u8]>::to_vec));
+                let certified = certificate
+                    .and_then(|c| szfriends_identity::identity::identity_key_from_certificate(&c, &presented))
+                    .is_some_and(|key| Some(key) == person.identity_key);
+                let was_pending = person.key_change_pending;
+                if certified {
+                    let _ = self.store.hold_pending_static_key(conversation, &presented);
+                } else if !was_pending {
                     person.key_change_pending = true;
                     let _ = self.store.save_person(&person);
+                }
+                if !was_pending {
                     let _ = self.store.record_event(conversation, szfriends_core::store::requests::event::KEY_CHANGED);
                 }
                 self.close(id, CloseReason::Normal);
@@ -374,17 +406,34 @@ impl State {
                 // both stay: this one stands by (ADR 0016)
                 let current = self.sessions.live_for(conversation);
                 self.trace_race(id, current, "both stay (another of their devices)");
-                // What that device offered is answered and received on this one.
-                self.resume_incoming(id, conversation);
-                return self.deliver_pending(id);
+                return self.stand_by(id, conversation);
             }
             Rival::Same(current) => current,
         };
+        // They dialed beside it: over iroh the peer may have restarted and left it (repeated.rs).
+        if !self.sessions.map.get(&id).is_some_and(|s| s.channel.is_initiator()) {
+            self.probe_beside(current);
+        }
+        // Every route at once (both sides set bit 11): nothing is replaced because it ranks lower. The new session
+        // joins the group of the one it met as a member, unless the group has a live link on its route already.
+        if self.all_routes_with(id, current) {
+            return self.beside(id, current);
+        }
+        // A peer that races (no bit 11): its rules, so both sides keep the same session.
+        // The session carrying them went quiet in the middle of a transfer: its route is gone (the peer, which dialed
+        // this one, ended it already), so the new one carries from now on whatever its route (ADR 0027 rule 5). The
+        // race would keep the dead LAN against a live Bluetooth until the silence closed it.
+        let quiet = crate::service::lanes::QUIET;
+        if self.head_quiet(current, quiet) && !self.head_quiet(id, quiet) {
+            self.trace_race(id, Some(current), "new one wins: the one carrying went quiet mid-transfer");
+            self.supersede(current);
+            return self.take_over(id, conversation);
+        }
         match self.race(id, current) {
             Some(true) => {
                 self.trace_race(id, Some(current), "new one wins, the other is superseded");
                 self.supersede(current);
-                self.adopt(id);
+                self.take_over(id, conversation);
             }
             // one dial too many from a device with a live session here is refused, so it backs off (repeated.rs)
             Some(false) | None if self.refuse_repeated_dial(id, current) => {}
@@ -411,6 +460,14 @@ impl State {
         };
         let (new_route, new_key) = initiator_key(self, id);
         let (old_route, old_key) = initiator_key(self, current);
+        let quic = |link: u64| self.sessions.map[&link].meta.transport == Some("iroh");
+        if new_route == old_route
+            && matches!(new_route, RouteMethod::Internet | RouteMethod::Relay)
+            && quic(id) != quic(current)
+        {
+            // At equal rank online, an iroh path wins over a data channel (ADR 0028 § 2); both ends see the same pair.
+            return Some(quic(id));
+        }
         if new_route == old_route && new_key == old_key {
             // One side dialed twice on one class: that initiator keeps the one carrying traffic.
             return self.sessions.map[&id].channel.is_initiator().then_some(false);
@@ -424,7 +481,6 @@ impl State {
         let Some(conversation) = session.conversation.clone() else { return };
         self.nearby.failures.remove(&conversation);
         self.nearby.retry_after.remove(&conversation);
-        self.relay_probe_now();
         self.form_group(id);
         self.send_profile(id);
         self.store_comparison_code(id);
@@ -432,6 +488,24 @@ impl State {
         self.resume_incoming(id, &conversation);
         self.deliver_pending(id);
         self.changed();
+    }
+
+    /// The winner of a race with the same device: it carries the conversation, unless the session it replaced stood by
+    /// beside another of the person's devices that carries it (ADR 0016); then it stands by in its place.
+    fn take_over(&mut self, id: u64, conversation: &str) {
+        match self.sessions.live_for(conversation) {
+            Some(other) if other != id => self.stand_by(id, conversation),
+            _ => self.adopt(id),
+        }
+    }
+
+    /// A session with another of the person's devices than the one carrying the conversation (ADR 0016): what that
+    /// device offered is answered and received on it, and the lanes that device opens join it, as they join the one
+    /// carrying. Without a group here, a phone's lanes beside a Mac's session were refused (token) every 5 s.
+    fn stand_by(&mut self, id: u64, conversation: &str) {
+        self.form_group(id);
+        self.resume_incoming(id, conversation);
+        self.deliver_pending(id);
     }
 
     /// The race's loser closes after what it queued; its transfers stop, durable first.
@@ -451,3 +525,6 @@ impl State {
 
 #[path = "links_end.rs"]
 mod ends;
+
+#[path = "links_beside.rs"]
+mod beside;

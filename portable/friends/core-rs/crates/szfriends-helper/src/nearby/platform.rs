@@ -49,6 +49,11 @@ pub trait PlatformDiscovery: Send + Sync {
     fn wifi_standing(&self) -> Option<szfriends_core::nearby::WifiStanding> {
         None
     }
+    /// This device's networks, VPN and power for the route planner's STATUS (ADR 0027 § 1); `None` where the platform
+    /// cannot say.
+    fn route_status(&self) -> Option<super::platform_status::PlatformStatus> {
+        None
+    }
 }
 
 /// Our registered entries and whether each is the public one.
@@ -104,21 +109,33 @@ impl Reports {
 
     /// Someone connected to our entry `name`; `address` is what the per-address admission limit counts.
     pub fn accepted(&self, name: &str, stream: PlatformStream, address: Option<String>, peer_to_peer: bool) {
+        self.accepted_link(name, LinkStream::Platform(stream), address, peer_to_peer);
+    }
+
+    /// As [`Reports::accepted`], for a stream the core holds itself beside the platform's (a Mac's QUIC listener
+    /// beside each entry). Dropping a stream closes it.
+    pub fn accepted_link(&self, name: &str, stream: LinkStream, address: Option<String>, peer_to_peer: bool) {
         let public = self.names.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied();
         let (Some(sink), Some(public)) = (&self.sink, public) else {
-            let mut stream = stream;
-            return (stream.outgoing)(None);
+            if let LinkStream::Platform(mut stream) = stream {
+                (stream.outgoing)(None);
+            }
+            return;
         };
         let route = if peer_to_peer { RouteMethod::PeerToPeerWifi } else { RouteMethod::Lan };
         let listener = if public { "public" } else { "hidden" }.to_owned();
-        let stream = LinkStream::Platform(stream);
         sink(Event::Accepted { stream, route, public, listener, address });
     }
 
     /// The connection a [`PlatformDiscovery::connect`] asked for, or `None`.
     pub fn opened(&self, dial: u64, stream: Option<PlatformStream>) {
+        self.opened_link(dial, stream.map(LinkStream::Platform));
+    }
+
+    /// As [`Reports::opened`], for a stream the core may have connected itself (a Mac's QUIC dial).
+    pub fn opened_link(&self, dial: u64, stream: Option<LinkStream>) {
         if let Some(sink) = &self.sink {
-            sink(Event::Dialed { dial, stream: stream.map(LinkStream::Platform) });
+            sink(Event::Dialed { dial, stream });
         }
     }
 }

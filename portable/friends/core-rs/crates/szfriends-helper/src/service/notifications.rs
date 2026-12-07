@@ -69,6 +69,8 @@ pub struct NotifyArea {
     /// The conversation each connection's focused window shows.
     focus: HashMap<u64, String>,
     last_seq: i64,
+    /// The store's version when its new items were last looked at: nothing new can be there while it stays.
+    scanned: Option<u64>,
     relations: HashMap<String, Relation>,
     join_ids: HashSet<String>,
     /// Files accepted automatically, notified once they arrive: transfer id to (conversation, sent at).
@@ -98,6 +100,7 @@ impl NotifyArea {
             test_home,
             focus: HashMap::new(),
             last_seq,
+            scanned: None,
             relations: relations(store),
             join_ids: HashSet::new(),
             awaiting: HashMap::new(),
@@ -178,8 +181,12 @@ impl State {
     /// After every input: what the store gained is decided now, and bursts whose second is up are posted.
     pub(crate) fn notify_pass(&mut self, dirty: bool) {
         let now = unix_now();
-        let (items, links) = self.notify_scan_items(now);
-        self.notify_check_awaiting(now);
+        let fresh = self.notify.scanned != Some(self.store.version());
+        let (items, links) = if fresh { self.notify_scan_items(now) } else { (false, HashMap::new()) };
+        if fresh {
+            self.notify_check_awaiting(now);
+            self.notify.scanned = Some(self.store.version());
+        }
         if dirty || items {
             self.notify_scan_people(now, &links);
             self.notify_scan_joins(now);
@@ -451,7 +458,7 @@ impl State {
             time_zone: super::local_time_zone(),
             ..Audience::default()
         };
-        let mut builder = SnapshotBuilder::new(audience, None);
+        let mut builder = SnapshotBuilder::new(audience, szfriends_core::presentation::AnimalSet::bundled().cloned());
         let (people, profile) = (self.people_facts(), self.profile_facts());
         builder.mention_directory = Some(MentionDirectory::new(&people, &profile));
         builder
@@ -605,14 +612,25 @@ impl State {
         }
     }
 
-    pub(crate) fn notify_set_prefs(&mut self, enabled: Option<bool>, preview: Option<bool>, background: Option<bool>) {
+    pub(crate) fn notify_set_prefs(
+        &mut self,
+        enabled: Option<bool>,
+        preview: Option<bool>,
+        background: Option<bool>,
+        mobile_data: Option<bool>,
+    ) {
         let prefs = &mut self.notify.prefs;
+        let mobile_data_before = prefs.mobile_data;
         prefs.enabled = enabled.unwrap_or(prefs.enabled);
         prefs.preview = preview.unwrap_or(prefs.preview);
         prefs.background = background.unwrap_or(prefs.background);
+        prefs.mobile_data = mobile_data.unwrap_or(prefs.mobile_data);
         prefs.save(self.store.state_dir());
         if !self.notify.prefs.enabled {
             self.notify.bursts.clear();
+        }
+        if self.notify.prefs.mobile_data != mobile_data_before {
+            self.mobile_data_switched();
         }
         self.changed();
     }
@@ -637,6 +655,7 @@ impl State {
             enabled: prefs.enabled,
             preview: prefs.preview,
             background: prefs.background,
+            mobile_data: crate::nearby::cellular::switch_shown().then_some(prefs.mobile_data),
             permission: self.notify.permission().into(),
             ios: cfg!(target_os = "ios"),
             windows: cfg!(windows),

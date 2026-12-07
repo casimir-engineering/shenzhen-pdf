@@ -2,8 +2,9 @@
 
 The Friends protocols and view contract implemented again in Rust, for Shenzhen 3D's Windows, Linux, Android and iOS
 builds and any later host off the Mac. [ADR 0015](../docs/adr/0015-portable-core.md) is the decision;
-[friends-portable-core.md](../../docs/plans/friends-portable-core.md) the plan and its waves. On a Mac, Friends stays
-the Objective-C helper in `../service/`.
+[friends-portable-core.md](../../docs/plans/friends-portable-core.md) the plan and its waves. On a Mac the apps still
+ship the Objective-C helper in `../service/`; [ADR 0028](../docs/adr/0028-one-core-one-ip-transport.md) replaces it
+with `szfriends-helper` in stages, and since stage 1a that helper runs on macOS in test homes.
 
 - `szfriends-wire`: frames and field rules, handshake payloads, preamble and prologue, the length-prefixed stream,
   route rank and the session race. Mirrors `service/session/SZFriendsFrame*.m`, `SZFriendsHandshakePayload.m`.
@@ -26,11 +27,16 @@ the Objective-C helper in `../service/`.
   `store/sync_*.rs`) and `sync/`: signed events, capture, the merge rules, tombstones, what a removed computer still
   counts for, secrets after a removal, file copies and the SYNC exchange (ADR 0014; `service/sync/`). Later areas
   arrive wave by wave, each mirroring its `service/` area.
-- `szfriends-helper`: the Windows and Linux helper (`service/helper/`): single instance by lock, the PROTOCOL.md
-  server over a Unix socket (peer uid checked both ways) or a named pipe (ADR 0015 § 8's checks), exit after the last
-  client, handover by build, the versioned per-user copy and `--handover` (§ 14), the Secret Service (with a 0600
-  file where none runs) and DPAPI key stores, sleep, wake and network events (§ 16), and the client an app's bridge
-  uses. `service/` is the Friends service behind the server: identity and store, the views built by
+- `szfriends-helper`: the Windows, Linux and macOS helper (`service/helper/`): single instance by lock, the
+  PROTOCOL.md server over a Unix socket (peer uid checked both ways) or a named pipe (ADR 0015 § 8's checks), exit
+  after the last client, handover by build, the versioned per-user copy and `--handover` (§ 14), the Secret Service
+  (with a 0600 file where none runs) and DPAPI key stores, sleep, wake and network events (§ 16), and the client an
+  app's bridge uses. On macOS (`macos/`, ADR 0028 stage 1a) it keeps the Objective-C helper's paths and rules, so the
+  apps' C client talks to it unchanged: the lock with its `<pid> <build>` record, the socket from
+  `client/szfriends_paths.c`, the peer checks of `SZFriendsPeerCheck.m` (same user; a team-signed helper admits only
+  its team's code), the signing policy (a team-signed helper ignores every `SZFRIENDS_*` variable), handover to the
+  build an app's embedded helper bundle names, and the Keychain item of `SZFriendsKeychainKeyStore.m`, which a test
+  home never reaches (a 0600 file under it instead). `service/` is the Friends service behind the server: identity and store, the views built by
   `szfriends-core`'s presentation, the intents read by its parser, and IK sessions between friends carrying messages
   and files through the outbox. `nearby/` finds people nearby (ADR 0004): the LAN adapter over mdns-sd (Linux),
   Windows' DNS-SD API with listeners only where the firewall admits them, or a phone's own DNS-SD; the Bluetooth
@@ -53,7 +59,10 @@ the Objective-C helper in `../service/`.
   knows it was removed. Links (`links` while online is set up): Add from a mention or a friend link, whose request
   carries the link's invite and is accepted at once by its maker (`service/friend_links.rs`), download links made and
   served (`service/links.rs`), and download links received through a guest connection of their own to the host, as
-  the link page opens them (`service/link_open/`, `service/link_receive.rs`). Search answers `unavailable`.
+  the link page opens them (`service/link_open/`, `service/link_receive.rs`). Search, Try again, a friend's new key
+  and the new-ID notice (`service/review.rs`); pictures (`service/pictures.rs`: animals everywhere, photos through
+  ImageIO on macOS) and file previews (`service/thumbnails.rs`: a friend's preview kept everywhere, ours drawn by
+  QuickLook on macOS).
   `tests/service.rs` runs two services end to end, `tests/nearby.rs` and `tests/bluetooth.rs` two services finding and
   asking each other, `tests/devices.rs` a computer joining another's profile and syncing with it (a friend and their
   messages included), `tests/online.rs` two services through the local host (two computers of one profile too, and
@@ -62,7 +71,9 @@ the Objective-C helper in `../service/`.
   `examples/befriend` makes two test homes friends. `tests/vm/` holds the pipe test plan's cross-account cases
   (`windows-pipe-plan.sh`) and the 6 MB size check (`helper-size.sh`).
 - `szfriends-helper-sys`: the Win32 calls the helper needs (byte lock, named pipe, token facts, DPAPI, power and
-  network notifications) behind a safe interface; empty elsewhere.
+  network notifications) behind a safe interface; on macOS a small Objective-C glue (`src/macos/glue.m`, compiled by
+  `build.rs` with ARC) for code signatures, the Keychain, IOKit sleep and wake and `nw_path_monitor`; empty
+  elsewhere.
 - `szfriends-datachannel-sys`: the helper's pinned WebRTC data-channel stack (libdatachannel, libjuice, usrsctp,
   Mbed TLS from `ext/`) built with `cc`, and a safe interface over it. Mirrors `deps/datachannel.mk` and
   `service/online/transport/`; its README records the wave 2 spike (targets, sizes).
@@ -74,6 +85,21 @@ the Objective-C helper in `../service/`.
   birthday prober; the transport over `szfriends-datachannel-sys` under the helper's candidate, description and
   fingerprint rules; download links served to the link page in a browser. Mirrors `service/online/` and
   `service/links/`. `resources/` holds copies of `../service/host/resources/` (a test checks they are the same).
+- - `szfriends-iroh` (ADR 0028 § 2): Friends sessions over iroh (1.6, rustls on ring), the one transport for every IP
+  path of protocol 3: LAN, direct Wi-Fi, Internet direct (iroh's hole punching) and our own iroh relay, all open at
+  once under QUIC multipath, with each connection's data striped over every path by what it delivers (iroh and noq-proto
+  1.6.0 with our marked changes, `vendor/iroh/src/szf.rs`; a dead path's in-flight data is sent again on the others at
+  once). One endpoint per helper run, keyed by the device's iroh secret key
+  (`iroh.key` in the state directory, never shown), ALPN `szf/3`, CUBIC on a near path (round trip under 10 ms) and
+  BBR v3 on the others, chosen per path, one bidirectional stream per connection carrying the Noise session as TCP does. No n0 DNS or
+  pkarr: addresses come only from DNS-SD (`q=<port>`), STATUS (endpoint id and addresses, bound per identity in
+  `iroh-peers`; a connection from another endpoint id is closed) and the host's signalling (the Iroh item). n0's public
+  relays only in netsim test builds with `SZFRIENDS_TEST_N0_RELAYS=1`. iroh's tokio runs on one thread of its own inside
+  the crate; the rest of the core sees blocking dials and each session's stream as two blocking halves
+  (`LinkStream::Quic`). The helper's `quic` feature (on in the desktop helper and in the Tauri plugin's phone builds)
+  sets handshake bit 10 (Friends protocol 3). Direct Wi-Fi boost lanes stay on TCP (iroh picks one path per peer). Off
+  on Windows until the installer's firewall rule covers UDP; a test home plays a helper without it with
+  `SZFRIENDS_TEST_QUIC=0`.
 - `szfriends-vectors`: the test-only loader for `../fixtures/vectors/`.
 - `szfriends-interop`: test-only. A Rust peer (the core on loopback TCP) and the Objective-C peer
   (`tools/objc-session-peer`, the helper's own session, store and transfer code) driven by the same JSON commands, a
@@ -140,6 +166,83 @@ From `portable/`:
 
 Formatting is `cargo fmt` at 120 columns (`rustfmt.toml`); `cargo clippy --workspace --all-targets` stays clean.
 No test reaches a real keychain, credential store, Keystore or any network beyond loopback.
+
+## Network conditions (test builds)
+
+`szfriends-helper`'s cargo feature `netsim` (`src/netsim/`; on phones the Tauri plugin's `netsim`, Shenzhen 3D's
+`friends-netsim`) shapes this core's own traffic at run time, so nobody touches a device's settings to try a network.
+It is in no default feature list and no release: the Android APK gets it only from `android-release.mjs --netsim`,
+which builds with `SZFRIENDS_TEST_NETSIM=1`, and `tools/release` refuses to run with any `SZFRIENDS_TEST_` switch set.
+A core built with it logs `test build: compiled with netsim` and `netsim compiled in … control on 127.0.0.1:<port>`
+at every start.
+
+Control: TCP on 127.0.0.1, one command per line, one reply line (`ok …` or `error …`). A desktop helper or
+`loopback-peer` listens on `$SZFRIENDS_NETSIM_PORT`, else on a free port it writes to `<state dir>/netsim.port`; a phone
+on 47300. `../tools/netsim <target> <command>` sends one, with `mac:<state dir>`, `mac:<port>` or `adb:<serial>` (it
+runs `adb -s <serial> forward` itself). Kinds: `lan`, `p2p_wifi`, `internet`, `relay`, `bluetooth` or `all`; after the
+kind an optional `up` (what this device sends), `down` (what it receives) or `both` (the default).
+
+```text
+rate <kind|all> [up|down|both] <rate|off>          2mbit, 500kbit (bits/s); 250kB, 1MB (bytes/s)
+delay <kind|all> [up|down|both] <time|off> [jitter <time>]
+loss <kind|all> [up|down|both] <percent|off>
+block <kind|all> [close <time>]                    links end after <time>, 30s by default
+unblock <kind|all>
+drop-wifi | restore-wifi
+leave-wifi | rejoin-wifi                           off the Wi-Fi network, radio on (direct Wi-Fi allowed)
+cellular on|off                                    Android test builds
+status                                             conditions, local STATUS facts, live links, bytes per kind
+restore                                            everything back
+send <friend> <path|random:<size>>                 offers a file (or random bytes: 10MB, 500kB); answers the transfer id
+nearby                                             who is nearby: name, relation, nearby or conversation id
+request <name|Friends ID>                          asks someone nearby to be friends
+accept <name>                                      accepts their friend request
+intent <json>                                      any client intent, e.g. {"type":"accept_offer","transfer_id":…}
+```
+
+The last five do what a person does with the app's buttons, so a check on a phone needs no file picker and no tap.
+`<friend>` and `<name>` are a conversation id or identity key (hex), a prefix of either, or the person's name; each
+must name exactly one person.
+
+Where each acts:
+
+- **iroh** (every IP path of protocol 3): on every datagram of the iroh endpoint's own UDP sockets, through a hook of
+  our vendored iroh (`vendor/iroh/src/szf.rs`), so iroh's hole punching runs as in a release and only the blocked kinds
+  are blocked; the relay is iroh's own transport: `block relay` drops its datagrams and `status` counts them, but it is not shaped. At a network change the tool sends (`drop-wifi`,
+  `leave-wifi`), iroh abandons at once the paths whose kind went with it. Loss drops datagrams; a rate queues them behind each other (about 100 ms of queue, then
+  tail drops); delay and jitter hold them (jitter keeps their order). BBR, loss recovery, path validation and the 30 s
+  idle timeout meet the real thing. A datagram's kind follows its own address (a connection runs on every path at
+  once): 192.168.49.0/24 (Android's Wi-Fi Direct group) is `p2p_wifi`, loopback, private, link-local and unique-local
+  addresses `lan` (an AWDL peer's fe80:: address too, and a global IPv6 address in the device's own /64), anything
+  else `internet`. An iroh session is never ended by the
+  tool: `drop-wifi` and a block's close time end TCP, Bluetooth and data-channel links, while an iroh connection loses
+  only the paths of that kind and goes on over the others.
+  Conditions set during a QUIC session meet BBR's 10-second minimum-RTT window: a delay added mid-transfer keeps the
+  congestion window at the old round trip's size (a few kilobytes) until BBR probes again, as a real path change would;
+  set delays before the session to measure a steady path.
+- **TCP, platform streams (Bluetooth, a Mac's or a phone's own connections) and data channels**: at the session's link
+  (`service/link_netsim.rs`): the rate paces bytes (both ways), delay and jitter hold them in order. Loss means nothing
+  on a reliable stream and is not applied. A data channel is shaped there too, not in libjuice (its ICE and SCTP have
+  no packet hook of ours).
+- **block**: dials of that kind fail (TCP at once, QUIC by timeout), new links of that kind are refused, live ones
+  stall, and after `close` (30 s, QUIC's idle timeout) they end as a lost route does; `unblock` lets the next dial
+  through.
+- **drop-wifi**: LAN and direct Wi-Fi links end at once, their dials and datagrams fail, the local STATUS reads no
+  Wi-Fi, no SSID and no network hashes (and no validated Internet unless a cable or cellular carries it), and the
+  service gets the network change a system notification gives (`network changed: …` in the log). Internet and relay
+  sessions go on, as over a phone's cellular. `restore-wifi` reverses it with another network change. A Mac's loopback
+  test homes read no local facts at all; there the STATUS says just no Wi-Fi and no Internet while it is dropped.
+- **leave-wifi**: off every Wi-Fi network with the radio on: the LAN goes as with `drop-wifi`, direct Wi-Fi stays,
+  and the owner's direct Wi-Fi rule reads the device as off Wi-Fi, so two phones that both left meet over direct
+  Wi-Fi. `rejoin-wifi` reverses it.
+- **cellular on|off** (Android): the plugin's Kotlin (`tauri/android/src/netsim/`, compiled only with
+  `SZFRIENDS_TEST_NETSIM=1`) requests the phone's cellular network
+  beside Wi-Fi and binds the process to it, so every socket opened from then on goes over cellular; then the network
+  change. With `drop-wifi` it is a phone on cellular alone. `off` unbinds.
+
+Two loopback test homes on one Mac, as the checks run them (`--features netsim`, `examples/befriend`,
+`examples/loopback-peer`, `$SZFRIENDS_TEST_LOOPBACK`): `tools/netsim mac:<home> rate all both 2mbit`, then `status`
+twice a few seconds apart for the bytes carried.
 
 ## Firewalls on Linux
 

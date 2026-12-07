@@ -21,6 +21,15 @@ impl PullArea {
         let Some(current) = self.current.as_ref() else { return Vec::new() };
         current.holders.iter().filter(|(id, h)| h.head == **id).map(|(id, h)| (*id, h.via == Via::Sync)).collect()
     }
+
+    /// The first session `old` of a holder's group ended and `new` carries the group now (`lanes_members.rs`): the
+    /// holders that were its lanes or members are `new`'s.
+    pub(crate) fn head_moved(&mut self, old: u64, new: u64) {
+        let Some(current) = self.current.as_mut() else { return };
+        for holder in current.holders.values_mut().filter(|h| h.head == old) {
+            holder.head = new;
+        }
+    }
 }
 
 impl State {
@@ -80,9 +89,9 @@ impl State {
                 }
                 if current.root == Some((root, shift)) {
                     holder.up = true;
-                    let (route, probe) = (holder.route, holder.probe);
+                    let (route, probe, piece_asks) = (holder.route, holder.probe, holder.piece_asks);
                     if let Some(pull) = current.pull.as_mut() {
-                        pull.source_up_asked(id, route, probe, now);
+                        pull.source_up_asked(id, route, piece_asks, probe, now);
                     }
                 } else {
                     holder.out = true; // another tree: not this file
@@ -132,7 +141,7 @@ impl State {
                         let mut pull = Pull::new(geometry, &missing, Config::default(), now);
                         let mut serving = 0;
                         for (holder, state) in current.holders.iter().filter(|(_, h)| h.up && !h.out) {
-                            pull.source_up_asked(*holder, state.route, state.probe, now);
+                            pull.source_up_asked(*holder, state.route, state.piece_asks, state.probe, now);
                             serving += 1;
                         }
                         crate::log!(
@@ -154,6 +163,11 @@ impl State {
                 let (offset, data) =
                     (frame.integer(tag::OFFSET).unwrap_or(0), frame.get(tag::DATA).unwrap_or_default());
                 let part = current.copy.part(offset, data);
+                // The slices whose pieces are all here now are credited to this holder.
+                let pieces = current.copy.take_arrived_pieces();
+                if let Some(pull) = current.pull.as_mut().filter(|_| !pieces.is_empty()) {
+                    pull.pieces_arrived(id, &pieces, now);
+                }
                 if matches!(part, CopyPart::Pending | CopyPart::Written(_) | CopyPart::Complete) {
                     current.holders.get_mut(&id).expect("checked").bytes += data.len() as u64;
                 }

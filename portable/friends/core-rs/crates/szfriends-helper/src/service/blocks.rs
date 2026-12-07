@@ -30,13 +30,18 @@ const BULK_SMALL_FRAMES: usize = 64;
 const BULK_DEPTH_FAST: usize = 32;
 
 /// Room for another part: fewer than four frames queued (sixteen on a LAN or direct Wi-Fi link), or more but all of
-/// them small.
+/// them small. On Bluetooth small means within four of its parts: up to 60 KiB parts were queued there, seconds of
+/// the radio that still went out after the other side stopped the copy (2026-12-04).
 pub(crate) fn bulk_has_room(channel: &szfriends_core::session::SecureChannel, route: RouteMethod) -> bool {
-    let depth = if matches!(route, RouteMethod::Lan | RouteMethod::PeerToPeerWifi) { BULK_DEPTH_FAST } else { BULK_DEPTH };
+    let depth =
+        if matches!(route, RouteMethod::Lan | RouteMethod::PeerToPeerWifi) { BULK_DEPTH_FAST } else { BULK_DEPTH };
+    let part = if route == RouteMethod::Bluetooth {
+        super::lanes::part_bytes(route)
+    } else {
+        szfriends_core::wire::consts::PART_BYTES_MAX
+    };
     let frames = channel.queued_frames().1;
-    frames < depth
-        || (frames < BULK_SMALL_FRAMES
-            && channel.queued_bulk_bytes() < depth * szfriends_core::wire::consts::PART_BYTES_MAX)
+    frames < depth || (frames < BULK_SMALL_FRAMES && channel.queued_bulk_bytes() < depth * part)
 }
 /// The serve's own window; the scheduler sizes what each lane holds (2 × rate × round trip), within § 3's limits.
 const WINDOW_BYTES: u64 = 64 << 20;
@@ -116,6 +121,11 @@ impl State {
 
     /// A new fast session: an unfinished download by blocks asks for what is missing. `false` when it goes by CHUNK.
     pub(crate) fn resume_blocks(&mut self, id: u64, record: &TransferRecord) -> bool {
+        self.resume_blocks_via(id, id, record)
+    }
+
+    /// The same for session `id`'s download, its WANT written on `via`, a live link of its group.
+    pub(crate) fn resume_blocks_via(&mut self, id: u64, via: u64, record: &TransferRecord) -> bool {
         if !self.fast_session(id) {
             if self.store.offered_tree(&record.transfer_id).is_some() {
                 self.store.drop_blocks(&record.transfer_id);
@@ -141,7 +151,7 @@ impl State {
             session.block_receivers.insert(record.transfer_id.clone());
         }
         for frame in frames::want_with_pieces(&wire, &missing, &pieces) {
-            self.send_on(id, &frame);
+            self.send_on(via, &frame);
         }
         if missing.is_empty() && pieces.is_empty() {
             // Every block arrived before the last session ended: the check and the ACK are all that is left.
@@ -250,9 +260,15 @@ impl State {
         if ranges.is_empty() && pieces.is_empty() {
             return self.unsolicited(id);
         }
-        // A WANT only for an offer this side made to that person, accepted (§ 8).
+        // A WANT only for an offer this side made to that person, accepted (§ 8). The WANT itself says they accepted:
+        // their OFFER_REPLY may come after it, when the session that carried the reply died before we read it and the
+        // next one resumes the download (WANT) before it delivers the outbox again (the reply). Then the WANT takes the
+        // file by blocks as that reply would have (`peer_took_blocks`), instead of ending the session as unsolicited.
         let ours = self.store.transfer(transfer).ok().flatten().is_some_and(|r| {
-            r.outgoing && r.conversation_id == conversation && r.state == szfriends_core::store::TransferState::Sending
+            use szfriends_core::store::{TransferEvent, TransferState};
+            let accepted = r.state == TransferState::Sending
+                || TransferEvent::Accepted.next_state(true, r.state) == TransferState::Sending;
+            r.outgoing && r.conversation_id == conversation && accepted
         });
         if !ours || self.start_block_send(id, transfer, conversation).is_none() {
             return self.unsolicited(id);
@@ -306,6 +322,9 @@ impl State {
         let mut done = send.slices.units_of_blocks(&geometry, &complete);
         done.extend(send.slices.have_pieces(&geometry, &pieces));
         done.sort_unstable();
+        // What the receiver has, kept past this session: the next one's bar and log start from it.
+        let acknowledged = super::meter::acknowledged_bytes(send, geometry.size);
+        self.meter.borrow_mut().reach(transfer, acknowledged);
         let now = szfriends_core::session::monotonic_now();
         if let Some(schedule) = self.sessions.groups.schedules.get_mut(&id) {
             let key = schedule.key(transfer);
@@ -399,13 +418,9 @@ impl State {
             let key = self.sessions.groups.schedules.get_mut(&head).map(|s| s.key(offer));
             for &lane in &lanes {
                 loop {
-                    let room = self
-                        .sessions
-                        .map
-                        .get(&lane)
-                        .is_some_and(|s| {
-                            s.channel.is_established() && bulk_has_room(&s.channel, s.meta.race_route(&s.channel))
-                        });
+                    let room = self.sessions.map.get(&lane).is_some_and(|s| {
+                        s.channel.is_established() && bulk_has_room(&s.channel, s.meta.race_route(&s.channel))
+                    });
                     if !room {
                         break;
                     }
@@ -420,7 +435,7 @@ impl State {
                         break;
                     };
                     if let Some(s) = self.sessions.map.get_mut(&lane) {
-                        super::meter::count(&self.meter, &part, s.meta.race_route(&s.channel));
+                        super::meter::count(&self.meter, &part, s.meta.race_route(&s.channel), lane, true);
                         s.channel.send_frame(&part, now);
                     }
                     if let (true, Some(key)) = (last, key) {

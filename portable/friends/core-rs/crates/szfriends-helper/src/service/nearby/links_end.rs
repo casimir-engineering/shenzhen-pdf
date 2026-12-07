@@ -82,13 +82,36 @@ impl State {
                     self.adopt(other);
                 }
             }
+            // What it was receiving goes on at once on the session left with the device that offered it: one that
+            // stood by beside another of the person's devices (ADR 0016) hands nothing over above, and the rest
+            // waited for a new session while a live Bluetooth one sat idle for 53 s (2026-12-05).
+            for other in self.sessions.open_for(conversation) {
+                if other != id {
+                    self.resume_incoming(other, conversation);
+                }
+            }
             // The friend superseded this session and nothing here replaces it: it kept one with another of our devices.
             // So did they when it never carried the conversation here: a session with another of their devices does
             // (a phone of theirs over Bluetooth), and this one reached a device of theirs that keeps its own with us.
             // Dialing again at once was closed again at once, some twenty times a second.
-            let superseded_by_peer =
-                matches!(&error, Some(SessionError::PeerClosed(reason)) if *reason == CloseReason::Superseded as u8);
-            let replaced = self.sessions.live_for(conversation).is_some() && was_adopted;
+            // A dial they refused as one too many beside a session they keep with this device (RepeatedDial, "they back
+            // off") is the same: our session's adoption had just cleared the failure backoff, so a phone redialled a
+            // friend's tablet over Bluetooth every 5 to 10 s for half an hour (2026-12-04), each dial a new link on the
+            // radio a Bluetooth copy to the Mac was using.
+            let superseded_by_peer = matches!(&error, Some(SessionError::PeerClosed(reason))
+                if *reason == CloseReason::Superseded as u8 || *reason == CloseReason::RepeatedDial as u8);
+            // A duplicate on a route of the group they keep with this device (every route at once), closed as
+            // superseded, is no session kept elsewhere either: the group with this very device goes on. (Refused as a
+            // repeated dial still backs off.)
+            let duplicate = matches!(&error, Some(SessionError::PeerClosed(reason))
+                if *reason == CloseReason::Superseded as u8);
+            let device = self.sessions.map.get(&id).and_then(|s| s.channel.remote_identity().copied());
+            let same_device = self.sessions.open_for(conversation).into_iter().any(|other| {
+                other != id
+                    && self.sessions.map.get(&other).and_then(|s| s.channel.remote_identity().copied()) == device
+            });
+            let replaced =
+                (self.sessions.live_for(conversation).is_some() && was_adopted) || (duplicate && same_device);
             if superseded_by_peer && meta.live && !meta.probe && !replaced {
                 self.note_session_kept_elsewhere(conversation);
             }
