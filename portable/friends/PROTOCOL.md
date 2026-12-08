@@ -218,7 +218,7 @@ Full examples: `fixtures/frames/reply-protocol-unsupported.json`, `fixtures/fram
 | `client.reveal_in` | The file manager's name, for "Show in Finder" |
 | `embedded_helper` | The helper inside this app's bundle, or `null` (a test client); drives handover |
 | `capabilities` | What this client can show or do (§ Capabilities) |
-| `open_formats` | Lowercase file extensions this app opens in place: received files in them offer Open; others offer Show in Finder. At most 512, each at most 128 characters |
+| `open_formats` | Lowercase file extensions this app opens in place: received files in them offer Open; others offer Show in Finder. `*` is every format (a phone app that opens any file with the app the phone has for it). At most 512, each at most 128 characters |
 | `locale` | BCP 47; M1 ships English, so the helper accepts any value and answers in English |
 
 Full examples: `fixtures/frames/hello.json`, `fixtures/frames/welcome.json`.
@@ -262,6 +262,8 @@ Lowercase dotted strings. Unknown ones are ignored on both sides.
 | `notifications.focus` | The host sends `set_focus` (§ Notifications) |
 | `notifications.ask` | The host shows the list's `notifications` banner with its `dismiss` action (macOS, iOS) |
 | `background.reachable` | An Android host that can keep Friends running in the background: Settings carries `notifications.background` |
+| `files.locate` | A phone app that can show a received file among the person's files (SZ Files, or another app beside it): with `files.share`, a received file carries Locate (`locate_file` with `path`) between Open and Share…; the view hands it to the host |
+| `friends.guest` | An app on a phone whose Friends another app holds for every app there (ADR 0030): Settings carries no `reset` (null), no `join` and no `notifications.background`, and the list no `join`; the app holding Friends offers them |
 | `transfers.progress` | The host draws a moving transfer's progress by route (§ Fast transfers): `progress` carries `routes`, `segments`, `amount_label`, `time_left_label`, `detail_label` and `finishing`, and `route_note` is null unless the Wi-Fi Direct boost has something to say. A transfer that ended carries `route_segments`, a thin bar of how it went through, when the helper kept it |
 | `transfers.boost` | The host shows the Wi-Fi Direct boost's question on a transfer: its `route_note` and the actions Go faster (`boost_transfer`) and Not now (`skip_boost`) (§ Fast transfers). Without it no view of that device asks, and the device never leaves its Wi-Fi network |
 
@@ -281,6 +283,7 @@ Lowercase dotted strings. Unknown ones are ignored on both sides.
 | `online` | Online friends (M2): the helper reaches friends over the Internet, and its words say so (§ Shared objects, Route, online). Absent in M1: no snapshot shows an Online or Connecting state or Internet wording |
 | `conversation.preview` | The `conversation_preview` view is implemented (§ Views): a host can show a conversation the moment the person opens it, from a snapshot taken before, without marking anything read |
 | `notifications` | This helper posts system notifications (§ Notifications): `set_focus`, `set_notifications`, `allow_notifications`, the settings' `notifications` and the list's `notifications` banner. Without it those intents fail with `unknown_intent` |
+| `folders.share` | Shared folders (§ Shared folders): `set_shared_folders`, `list_shared_folders`, `browse_shared`, `stat_shared` and `copy_shared`. Without it they fail with `unknown_intent` and hosts offer no sharing |
 | `files.documents` | A file object may carry `document` (§ Intents, Documents): a document sent as its archive shows as the document on both sides, and arrives as the document's folder. Without it a host sends its documents' files as they are |
 
 An M1 helper announces `nearby.network`, `nearby.bluetooth`, `host.checkin`, `messages.status`, `messages.cancel` and
@@ -333,6 +336,11 @@ composer on the reply already shows the sent message. Field types are in § Sche
 | `fetch_from_friend` | `transfer_id` | Get a file a friend sent again, from that friend, when none of the person's computers has it anymore (Get again, § Getting a file again; helper capability `files.again`) |
 | `boost_transfer` | `transfer_id` | Go faster on a transfer's Wi-Fi Direct question (§ Fast transfers; client capability `transfers.boost`). `stale` once the question is gone |
 | `skip_boost` | `transfer_id` | Not now on that question: it goes, and is never asked again for that transfer. `stale` once the question is gone |
+| `set_shared_folders` | `conversation_id`, `folders` | The folders this friend may browse and copy from, replacing what they had (§ Shared folders; helper capability `folders.share`) |
+| `list_shared_folders` | — | Every friend's shared folders, for Settings |
+| `browse_shared` | `conversation_id`, `folder_id?`, `path?`, `from?` | A friend's shared folders (no `folder_id`), or what one holds at `path`; with `from`, one page of it |
+| `stat_shared` | `conversation_id`, `folder_id`, `path?` | One file or folder of a friend's shared folder |
+| `copy_shared` | `conversation_id`, `folder_id`, `path?`, `destination?` | Copy a file or folder of a friend's shared folder to this device |
 | `set_focus` | `conversation_id` | The conversation this client's focused window shows, or `null`; no notification for it (§ Notifications) |
 | `set_notifications` | `enabled?`, `preview?`, `background?`, `mobile_data?` | This device's notification switches (§ Notifications) |
 | `allow_notifications` | — | Ask the system for permission to show notifications (macOS, iOS, Android) |
@@ -491,6 +499,8 @@ has nothing useful to say (protocol errors). `details` carries machine-readable 
 | `link_changed` | `receive_link`: the sender's file changed after the link was made, so the link no longer delivers it | no |
 | `link_failed` | `receive_link`: no connection opened, or what arrived did not match the file; nothing was kept | yes |
 | `too_many_links` | `make_download_link` while 50 download links are live, the Friends host's limit | no |
+| `friend_offline` | `browse_shared`, `stat_shared`, `copy_shared`: the friend's device was not reached, or did not answer within 15 seconds (§ Shared folders) | yes |
+| `friend_unsupported` | `browse_shared`, `stat_shared`, `copy_shared`: the friend's app does not share folders yet (§ Shared folders) | no |
 | `internal` | A helper bug; logged with detail, shown as a generic failure. `reset_friends` that could not remove the stored identity sends `details.reason` `identity_not_removed`: nothing was changed, and the message says so | yes |
 | `not_ready` | Client-side only: the client is not connected, nothing was sent | yes |
 | `connection_lost` | Client-side only: the connection dropped while the intent waited for its reply | yes |
@@ -891,7 +901,8 @@ The new computer's side of joining a person's existing profile, with the helper 
     standing by with the person's other devices and their lanes (the You route: with any of the person's computers).
     Each is `{"method": …, "state": "carrying"|"idle"}`, `carrying` while file bytes or their acknowledgements
     (PART, CHUNK, HAVE, PROGRESS, either way) crossed it in the last 2 s. A dial still running, a lane being opened
-    and a session not yet established are never listed, so attempts change nothing drawn. Views that read it draw
+    and a session not yet established are never listed, so attempts change nothing drawn; nor is a link beside the
+    first one until it has stayed up 3 s or carries, so a dial the other side closes at once changes nothing either. Views that read it draw
     one icon per entry, in that order, where `carried`'s icons stood, in the route's colour while `carrying` and in
     the secondary text colour while `idle`, with no animation; the VPN shield as for `carried`. Views that do not
     read it go on drawing `carried` and `moving`, which stay as they were. The route's `label` names these ways too
@@ -935,7 +946,7 @@ The new computer's side of joining a person's existing profile, with the helper 
   with the item's `transfer_id`, `add_from_mention` with the action's own `friends_id`, `identity_key` and `name`, and likewise
   `revoke_device` with its `device_id`, `approve_join` and `deny_join` with its `join_id`, `join_profile` with its
   `friends_id`) or a client-side action (`open_file`,
-  `show_file` with `path`; `open_settings` with `settings_target`; `choose_received_folder`, § Views, `settings`;
+  `show_file` and `locate_file` with `path`; `open_settings` with `settings_target`; `choose_received_folder`, § Views, `settings`;
   `open_join`, which shows the `join` view, § Joining). `label` and `style` (`primary`, `secondary`,
   `link`, `destructive`) are display-ready; `note` is an optional explanation shown under the button. When
   `confirm` is present the view asks with that dialog first and sends the intent only on its confirm button;
@@ -1400,6 +1411,43 @@ whose history was deleted; `not_allowed` when the file is on this computer alrea
 holds it (Download here applies), it is not a file a friend sent this person, that person is not a friend now, or this
 computer was removed from the profile; `disk_full` when the file does not fit. A friend's helper without `files.again`
 never answers: the item stays `fetching` with the waiting words.
+
+## Shared folders
+
+A person shares chosen folders with a friend, read-only, and can take them back at any time
+([ADR 0029](docs/adr/0029-shared-folders.md)). The friend browses them and copies files and folders from them, as
+from a server. Helpers speak it only with helpers that set capability bit 12, so a friend on a released app is never
+asked (`friend_unsupported`).
+
+**Sharing.** `set_shared_folders` gives one friend their whole set at once: each entry of `folders` is either
+`{"path": …}`, a folder of this device (an absolute path; `file_missing` when it is not a folder, `not_allowed`
+inside the Friends state directory), or `{"name": …, "items": […]}`, a folder the app makes up from files and
+folders anywhere on the device (absolute paths; SZ Files' "Unified Download"), which the app sends again whenever its
+items change. At most 64 folders per friend, 100,000 items per list. An empty `folders` stops sharing with that
+friend. The result lists the folders with their `folder_id`, which stays the same while a folder stays shared. What
+is no longer shared stops at once: the friend's next request about it is `not_found`, and copies of it still queued
+or moving are cancelled. Shared folders belong to this device: they never sync to the person's other devices.
+`list_shared_folders` answers every friend's folders, with `path` for a folder and `items` (a count) for a list.
+
+**Browsing.** `browse_shared` without `folder_id` answers the friend's shared folders (`folders`, possibly empty);
+with one, `entries`: what that folder holds at `path` (`""` or absent for the folder itself, else `/`-separated
+names from it, as `entries[].path` gives them): a folder's by name, a list's top level in the list's order (the
+app's: Unified Download is newest first), at most 20,000. With `from` (0 for the first page) it answers one page
+instead, as soon as the friend's device sends it: `entries` from that position and `next`, the `from` of the next
+page, or `null` after the last; a listing asked page by page has no limit. The friend's device reads the listing when
+asked for page 0 and serves the next pages from what it read for a minute. `stat_shared` answers one `entry`.
+Each request goes to the friend's device and is answered when it answers: within 15 seconds, or `friend_offline`
+(retryable) when no session with them came up or they did not answer. A path the friend's device does not serve is
+`not_found`: anything outside the shared folder (`..`, a symbolic link leading out), and anything no longer shared.
+Symbolic links are left out of listings and copies.
+
+**Copying.** `copy_shared` copies a file, or a folder with everything in it, to `destination` (an absolute folder
+of this device; the folder received files go to when absent). The friend's device offers each file as it would any
+file, through the same routes and fast transfers, and this device takes them at once whatever automatic acceptance
+says, keeping the folders below what was copied; a name already taken gets " (2)". The result says how many files and
+bytes are coming (`copy_id`, `files`, `bytes`); they then show in the conversation as files received, on both sides,
+so the person sharing sees what was copied. At most 10,000 files per copy (`too_many_files`: copy smaller folders).
+Empty folders are not copied.
 
 ## Joining
 
@@ -1938,7 +1986,7 @@ id: string
 ### Shared objects
 
 ```schema type.error
-code: enum(bad_frame,frame_too_large,hello_required,protocol_unsupported,unknown_intent,invalid_field,not_found,not_allowed,rate_limited,too_many_subscriptions,identity_unavailable,name_invalid,id_invalid,id_is_yours,already_friends,blocked,not_friends,file_missing,folder_not_supported,too_many_files,source_changed,disk_full,picture_invalid,scope_invalid,stale,mention_mismatch,link_offline,link_changed,link_failed,too_many_links,internal,not_ready,connection_lost)
+code: enum(bad_frame,frame_too_large,hello_required,protocol_unsupported,unknown_intent,invalid_field,not_found,not_allowed,rate_limited,too_many_subscriptions,identity_unavailable,name_invalid,id_invalid,id_is_yours,already_friends,blocked,not_friends,file_missing,folder_not_supported,too_many_files,source_changed,disk_full,picture_invalid,scope_invalid,stale,mention_mismatch,link_offline,link_changed,link_failed,too_many_links,friend_offline,friend_unsupported,internal,not_ready,connection_lost)
 message: string|null
 retryable: bool
 details: object
@@ -1975,7 +2023,7 @@ state: enum(carrying,idle)   # carrying: file bytes or their acknowledgements cr
 ```
 
 ```schema type.action
-action: enum(accept_request,decline_request,cancel_request,block,unblock,remove_friend,send_request,add_from_mention,accept_offer,decline_offer,cancel_transfer,cancel_message,retry_item,mark_verified,accept_key_change,dismiss_banner,start_visibility,stop_visibility,activate,reset_friends,delete_history,open_file,show_file,open_settings,add_from_link,receive_link,reset_friend_link,revoke_link,revoke_device,fetch_from_device,fetch_from_friend,boost_transfer,skip_boost,join_profile,cancel_join,approve_join,deny_join,choose_received_folder,open_join,allow_notifications)
+action: enum(accept_request,decline_request,cancel_request,block,unblock,remove_friend,send_request,add_from_mention,accept_offer,decline_offer,cancel_transfer,cancel_message,retry_item,mark_verified,accept_key_change,dismiss_banner,start_visibility,stop_visibility,activate,reset_friends,delete_history,open_file,show_file,open_settings,add_from_link,receive_link,reset_friend_link,revoke_link,revoke_device,fetch_from_device,fetch_from_friend,boost_transfer,skip_boost,join_profile,cancel_join,approve_join,deny_join,choose_received_folder,open_join,allow_notifications,locate_file)
 label: string
 style: enum(primary,secondary,link,destructive)
 note?: string|null
@@ -1983,7 +2031,7 @@ confirm?: @confirm|null      # ask first; reset_friends and remove_friend always
                              # carry an `option`, § Shared objects, Action)
 arm?: @arm|null              # ask for a second click first; block always carries one
 then?: enum(open_join)|null  # reset_friends only, for the view: what it shows once the reset succeeded; never sent
-path: string when action=open_file,show_file
+path: string when action=open_file,show_file,locate_file
 settings_target: enum(local_network_privacy,bluetooth_privacy,bluetooth,wifi,notifications) when action=open_settings
 kind?: enum(id_changed,notifications) when action=dismiss_banner   # absent means id_changed
 friends_id: string when action=add_from_mention,join_profile   # the intent's fields, sent as they are
@@ -2486,6 +2534,7 @@ data.history.label: string
 data.history.note: string        # "Stored on this computer…"; "this device" with `files.share`
 data.history.action_label: string
 data.history.confirm: @confirm
+data.reset: object|null          # null in a guest app (`friends.guest`)
 data.reset.label: string
 data.reset.note: string
 data.reset.action_label: string
@@ -2820,6 +2869,38 @@ transfer_id: string
 transfer_id: string
 ```
 
+```schema intent.set_shared_folders
+conversation_id: string
+folders: array
+folders[].path?: string              # a folder of this device
+folders[].name?: string              # a list folder's name
+folders[].items?: array              # with name: absolute paths of its files and folders
+folders[].items[]: string
+```
+
+```schema intent.list_shared_folders
+type: enum(list_shared_folders)
+```
+
+```schema intent.browse_shared
+conversation_id: string
+folder_id?: string|null              # absent: the friend's shared folders
+path?: string                        # inside the folder, "/"-separated; "" for the folder itself
+```
+
+```schema intent.stat_shared
+conversation_id: string
+folder_id: string
+path?: string
+```
+
+```schema intent.copy_shared
+conversation_id: string
+folder_id: string
+path?: string
+destination?: string|null            # an absolute folder; absent: where received files go
+```
+
 ```schema intent.disable
 type: enum(disable)
 ```
@@ -2932,6 +3013,52 @@ result.messages[].sender_label: string
 result.messages[].sent_at: string
 result.messages[].text: string
 result.truncated: bool
+```
+
+```schema result.set_shared_folders
+result.folders: array
+result.folders[].folder_id: string
+result.folders[].name: string
+result.folders[].kind: enum(folder,list)
+```
+
+```schema result.list_shared_folders
+result.friends: array
+result.friends[].conversation_id: string
+result.friends[].name: string|null
+result.friends[].folders: array
+result.friends[].folders[].folder_id: string
+result.friends[].folders[].name: string
+result.friends[].folders[].kind: enum(folder,list)
+result.friends[].folders[].path: string|null
+result.friends[].folders[].items: integer|null
+```
+
+```schema result.browse_shared
+result.folders?: array               # without folder_id
+result.folders[].folder_id: string
+result.folders[].name: string
+result.folders[].kind: enum(folder,list)
+result.entries?: array               # with folder_id
+result.entries[].name: string
+result.entries[].path: string
+result.entries[].kind: enum(file,folder)
+result.entries[].size?: integer
+result.entries[].modified: integer
+```
+
+```schema result.stat_shared
+result.entry: object
+result.entry.name: string
+result.entry.kind: enum(file,folder)
+result.entry.size?: integer
+result.entry.modified?: integer
+```
+
+```schema result.copy_shared
+result.copy_id: string
+result.files: integer
+result.bytes: integer
 ```
 
 ## Friends protocol 1 and 2

@@ -22,11 +22,16 @@ pub use share::{ShareMenu, LINK_DAYS};
 
 const MAX_OFFERED_FILES: usize = 4096;
 
-/// What the app's panel implements, and on a phone `files.share`: received files go to the share sheet.
-fn client_capabilities(app: &[String]) -> Vec<String> {
+/// What the app's panel implements, and on a phone `files.share`: received files go to the share sheet. A guest
+/// (ADR 0030) says so (`friends.guest`) and does not keep Friends running in the background: the home app does.
+fn client_capabilities(app: &[String], guest: bool) -> Vec<String> {
     let mut capabilities = app.to_vec();
     if cfg!(any(target_os = "android", target_os = "ios")) && !capabilities.iter().any(|c| c == "files.share") {
         capabilities.push("files.share".into());
+    }
+    if guest {
+        capabilities.retain(|c| c != "background.reachable");
+        capabilities.push("friends.guest".into());
     }
     capabilities
 }
@@ -88,7 +93,30 @@ impl<R: Runtime> Host<R> {
     }
 
     pub fn state_dir(&self) -> Option<PathBuf> {
-        self.lock().state_dir.clone()
+        self.connector.as_ref().and_then(|c| c.state_dir()).or_else(|| self.lock().state_dir.clone())
+    }
+
+    /// Android, ADR 0030: the home app's core serves this app, so files cross into and out of the home's folder.
+    pub fn guest(&self) -> bool {
+        self.connector.as_ref().is_some_and(|c| c.guest())
+    }
+
+    /// A guest's copy of a file in the home's folder, at `<new private folder>/<inner>/<name>` (swept like staged
+    /// files); and that new folder, which the caller may remove once it is done with the copy.
+    pub fn fetch_from_home(&self, path: &str, inner: &str) -> Option<(PathBuf, PathBuf)> {
+        let connector = self.connector.clone()?;
+        let folder = crate::files::picked_folder(&self.fetched()?).ok()?;
+        let target = folder.join(inner);
+        let copy = std::fs::create_dir(&target).ok().and_then(|()| connector.fetch_from_home(path, &target));
+        if copy.is_none() {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+        copy.map(|copy| (copy, folder))
+    }
+
+    /// Where a guest keeps its copies of the home's files.
+    fn fetched(&self) -> Option<PathBuf> {
+        self.outgoing().and_then(|o| o.parent().map(|p| p.join("Fetched")))
     }
 
     fn settings_file(&self) -> Option<PathBuf> {
@@ -189,7 +217,7 @@ impl<R: Runtime> Host<R> {
             app_version: self.config.app_version.clone(),
             toolkit: "tauri".into(),
             reveal_in: crate::reveal_in().into(),
-            capabilities: client_capabilities(&self.config.capabilities),
+            capabilities: client_capabilities(&self.config.capabilities, self.guest()),
             open_formats: self.config.open_formats.clone(),
             locale: self.config.locale.clone(),
             // Where a notification's click opens this app (ADR 0017): the scheme its Friends links use.
@@ -206,6 +234,9 @@ impl<R: Runtime> Host<R> {
         if let Some(outgoing) = self.outgoing() {
             std::thread::spawn(move || crate::files::sweep_outgoing(&outgoing));
         }
+        if let Some(fetched) = self.fetched() {
+            std::thread::spawn(move || crate::files::sweep_outgoing(&fetched));
+        }
         self.announce();
     }
 
@@ -213,7 +244,8 @@ impl<R: Runtime> Host<R> {
     fn detach(&self, disabling: bool) {
         let mut state = self.lock();
         let Some(link) = state.link.take() else { return };
-        link.stop(disabling);
+        // A guest turning Friends off turns it off in this app only: the home's core keeps serving the others.
+        link.stop(disabling && !self.guest());
         let deliveries = state.router.stopped();
         state.link_state = Some(LinkState::Idle);
         drop(state);
@@ -306,6 +338,21 @@ impl<R: Runtime> Host<R> {
             Err(FieldError(field)) => return json!({"reply": refusal("invalid_field", json!({"field": field}))}),
         };
         let kind = kind.as_str().unwrap_or_default();
+        // A guest's files go to the home's folder first, where its core can read them.
+        #[cfg(target_os = "android")]
+        let fields = match self.connector.clone().filter(|c| c.guest()) {
+            Some(connector) => {
+                let (owned, mut fields) = (kind.to_owned(), fields);
+                let staged = tauri::async_runtime::spawn_blocking(move || {
+                    crate::link::guest::stage_paths(&*connector, &owned, &mut fields).map(|()| fields)
+                });
+                match staged.await {
+                    Ok(Some(fields)) => fields,
+                    _ => return json!({"reply": refusal("file_missing", json!({}))}),
+                }
+            }
+            None => fields,
+        };
         let owner = Owner::Window(label.to_owned());
         let receiver = {
             let mut state = self.lock();

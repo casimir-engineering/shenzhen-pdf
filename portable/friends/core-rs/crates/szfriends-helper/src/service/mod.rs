@@ -65,6 +65,9 @@ mod routes;
 pub mod seed;
 mod serving;
 mod sessions;
+mod shares;
+mod shares_fs;
+mod shares_grants;
 mod shown_files;
 mod tcp_health;
 mod test_routes;
@@ -113,6 +116,7 @@ const CAPABILITIES: &[&str] = &[
     "files.again",
     "received.folder",
     "notifications",
+    "folders.share",
 ];
 
 fn capabilities(bluetooth: bool) -> Vec<String> {
@@ -405,6 +409,8 @@ pub(crate) struct State {
     pub(crate) routes: routes::RoutesArea,
     /// ADR 0019: the Wi-Fi Direct boost (`boost.rs`).
     pub(crate) boost: boost::BoostArea,
+    /// ADR 0029: folders shared with friends and friends' folders browsed (`shares.rs`).
+    pub(crate) shares: shares::SharesArea,
     /// Mobile data: beside Wi-Fi on Android, or kept off by Settings' "Use mobile data" (`cellular.rs`).
     pub(crate) cellular: cellular::CellularArea,
     /// Get again and own-device copies asked for by blocks on fast sessions (ADR 0018 § 4), which both helpers
@@ -445,6 +451,8 @@ pub(crate) struct State {
     /// The sessions carrying file bytes or acknowledgements when the views last heard: their links are drawn carrying,
     /// and idle once they stop (`live_routes`), without waiting for another change.
     pub carrying_shown: Vec<(u64, usize)>,
+    /// The links settled enough to be drawn when the views last heard (`route_view.rs`, `note_settled`).
+    pub settled_shown: Vec<u64>,
     /// Which paths of each iroh session carry, as drawn (`path_meter.rs`).
     pub(crate) path_meter: path_meter::PathMeter,
     /// The transfers waiting when the views last heard (nothing moved for a few seconds): their cards say so, and
@@ -551,6 +559,9 @@ fn run(mut state: State, inbox: Receiver<Input>) {
             state.meter.borrow().carrying_sessions(szfriends_core::session::monotonic_now().as_secs_f64());
         if carrying_now != state.carrying_shown {
             state.carrying_shown = carrying_now;
+            state.changed();
+        }
+        if state.note_settled() {
             state.changed();
         }
         if state.read_paths(szfriends_core::session::monotonic_now().as_secs_f64()) {
