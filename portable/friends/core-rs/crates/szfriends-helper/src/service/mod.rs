@@ -173,9 +173,24 @@ impl std::fmt::Display for StartError {
     }
 }
 
+/// The app the core runs in on a phone, which holds Friends' permissions for every app that reaches it there.
+static HOME_APP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Names the app this process's core runs in (a phone's embedded start), so the words for another app's connection
+/// name it where its permissions are meant. The first name stays.
+pub fn set_home_app(name: &str) {
+    let _ = HOME_APP.set(name.to_owned());
+}
+
+/// The app set with [`set_home_app`], if any.
+pub fn home_app() -> Option<String> {
+    HOME_APP.get().cloned()
+}
+
 /// The audience a connection's snapshots are worded for.
 pub(crate) fn audience(client: &ClientInfo, capabilities: &[String]) -> Audience {
     Audience {
+        home_app: home_app(),
         app_name: client.app_name.clone(),
         reveal_in: client.reveal_in.clone(),
         locale: client.locale.clone(),
@@ -287,6 +302,21 @@ impl Service {
         let (tell, told) = channel();
         self.send(Input::Deferred(Box::new(move |state| {
             state.release_identity_for_reset();
+            let _ = tell.send(state.store.nearby_permissions_requested());
+        })));
+        let activated = told.recv_timeout(STOP_WAIT).unwrap_or(false);
+        let (done, wait) = channel();
+        self.send(Input::Shutdown(done));
+        let _ = wait.recv_timeout(STOP_WAIT);
+        activated
+    }
+
+    /// Stops the service as at exit, keeping its identity (the host releases nothing): a phone's Friends home that
+    /// takes another app's account while it runs (ADR 0030 § 3) closes this store before the folder changes, then
+    /// starts a service on the account now there. Whether the person had opened Friends here (Nearby activated).
+    pub fn close(&self) -> bool {
+        let (tell, told) = channel();
+        self.send(Input::Deferred(Box::new(move |state| {
             let _ = tell.send(state.store.nearby_permissions_requested());
         })));
         let activated = told.recv_timeout(STOP_WAIT).unwrap_or(false);

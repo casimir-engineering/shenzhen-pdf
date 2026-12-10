@@ -29,6 +29,21 @@ internal object Calls {
     const val URI = IBinder.FIRST_CALL_TRANSACTION + 7
     const val ACTIVITY = IBinder.FIRST_CALL_TRANSACTION + 8
     const val OPEN = IBinder.FIRST_CALL_TRANSACTION + 9
+    /**
+     * The account's secrets and a list of its files (a pipe of `size<TAB>path` lines), for a move file by file;
+     * the source's core stops first when it is the account in use. Slot: "" or one put aside (Account.SLOT).
+     */
+    const val FILES = IBinder.FIRST_CALL_TRANSACTION + 10
+    /** One file of that list, opened read-only. */
+    const val FILE = IBinder.FIRST_CALL_TRANSACTION + 11
+    const val LAST = FILE
+
+    /**
+     * GuestService only (ADR 0031): what the home answers an app from another developer about itself, before
+     * anything else: `decision` (`allowed`, `refused` or `unknown`), `home` (the package that is the home now) and
+     * `label` (its name).
+     */
+    const val STATUS = IBinder.FIRST_CALL_TRANSACTION + 12
 
     /** The guest's callback: the home asks it to start HomeActivity (a one-way call). */
     const val CALLBACK_DESCRIPTOR = "app.shenzhen.friends.home.Guest"
@@ -47,8 +62,11 @@ internal fun Parcel.writeDescriptor(pfd: ParcelFileDescriptor?) {
 internal fun Parcel.readDescriptor(): ParcelFileDescriptor? =
     if (readInt() == 0) null else ParcelFileDescriptor.CREATOR.createFromParcel(this)
 
-/** A binding to `packageName`'s HomeService. */
-internal class HomeLink(context: Context, val packageName: String) {
+/** The app answered that it does not know the call: a version from before it. */
+internal class Refused(code: Int) : IOException("call $code refused")
+
+/** A binding to `packageName`'s HomeService, or its GuestService with `action` ACTION_GUEST (ADR 0031). */
+internal class HomeLink(context: Context, val packageName: String, private val action: String = FriendsHome.ACTION_HOME) {
     private val context = context.applicationContext
     private val lock = Object()
     private var binder: IBinder? = null
@@ -92,7 +110,7 @@ internal class HomeLink(context: Context, val packageName: String) {
         synchronized(lock) {
             binder?.takeIf { it.isBinderAlive }?.let { return it }
             if (!bound) {
-                val intent = Intent(FriendsHome.ACTION_HOME).setPackage(packageName)
+                val intent = Intent(action).setPackage(packageName)
                 bound = try {
                     context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
                 } catch (e: SecurityException) {
@@ -114,9 +132,11 @@ internal class HomeLink(context: Context, val packageName: String) {
         try {
             data.writeInterfaceToken(Calls.DESCRIPTOR)
             write(data)
-            if (!target.transact(code, data, reply, 0)) throw IOException("call $code refused")
+            if (!target.transact(code, data, reply, 0)) throw Refused(code)
             reply.readException()
             return read(reply)
+        } catch (e: Refused) {
+            throw e
         } catch (e: android.os.RemoteException) {
             throw IOException("Friends home $packageName went away", e)
         } catch (e: RuntimeException) {

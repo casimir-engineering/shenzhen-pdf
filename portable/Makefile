@@ -177,8 +177,8 @@ MAC_SWIFT_OBJ := $(MAC_APP_OBJ_DIR)/mac/SPDFMacVoiceTranscriber.swift.o
 MAC_SWIFT_LIB_DIRS = -L"$$(xcrun --show-sdk-path)/usr/lib/swift" \
 	-L"$$(dirname "$$(xcrun --find swiftc)")/../lib/swift/macosx"
 MAC_SWIFT_LINK = $(MAC_SWIFT_OBJ) $(MAC_SWIFT_LIB_DIRS) -Wl,-rpath,/usr/lib/swift -weak_framework Speech
-MAC_VERSION ?= 26.12.8
-MAC_BUILD ?= 6
+MAC_VERSION ?= 26.12.10
+MAC_BUILD ?= 1
 # The release this app is, as people see it and the updater compares it (mac/Info.plist SZFReleaseTag, which
 # cut-release.sh sets). MAC_BUILD alone is not it: Friends changes raise MAC_BUILD between releases.
 MAC_RELEASE_TAG ?=
@@ -1174,7 +1174,7 @@ include mac/friends/tests/ui-e2e/friends-ui-e2e.mk
 friends-tests: friends-suite mac-friends-host-adapter-tests friends-ui-e2e
 	$(if $(FRIENDS_UI_E2E_VARIANTS)$(FRIENDS_UI_E2E_FLOWS),@:,$(call spdf_test_stamp,friends-tests))
 
-# Shenzhen Friends in ShenzhenPDF.app (friends/README.md § Integration the lead owns). Read after friends.mk, so the
+# Shenzhen Friends in ShenzhenPDF.app (friends/docs/ARCHITECTURE.md § Integration the lead owns). Read after friends.mk, so the
 # Friends variables are set here and prerequisite lists get a second expansion.
 #
 # The app links the views, the client library, cJSON and the avatars set, never the picture pipeline or libsodium:

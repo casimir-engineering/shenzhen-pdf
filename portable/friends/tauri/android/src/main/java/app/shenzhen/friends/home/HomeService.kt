@@ -36,7 +36,7 @@ class HomeService : Service() {
         private val context: Context get() = service.applicationContext
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            if (code !in app.shenzhen.friends.home.Calls.DESCRIBE..app.shenzhen.friends.home.Calls.OPEN) {
+            if (code !in app.shenzhen.friends.home.Calls.DESCRIBE..app.shenzhen.friends.home.Calls.LAST) {
                 return super.onTransact(code, data, reply, flags)
             }
             data.enforceInterface(app.shenzhen.friends.home.Calls.DESCRIPTOR)
@@ -63,6 +63,7 @@ class HomeService : Service() {
                 c.DESCRIBE -> {
                     val facts = Account.describe(context)
                     facts.putString(Account.ROLE, FriendsHome.role(context).toString())
+                    facts.putParcelableArrayList(Account.RETIRED, Account.describeRetired(context))
                     reply.writeNoException()
                     reply.writeBundle(facts)
                 }
@@ -118,6 +119,34 @@ class HomeService : Service() {
                 c.ACTIVITY -> {
                     data.readStrongBinder()?.let { Presence.callback(it) }
                     reply.writeNoException()
+                }
+                c.FILES -> {
+                    val slot = data.readString().orEmpty()
+                    if (slot.isEmpty()) halt()
+                    val secrets = Account.secrets(context, slot)
+                    val keys = Bundle()
+                    for ((name, secret) in secrets) keys.putByteArray(name, secret)
+                    val listing = Account.files(context, slot)
+                        .joinToString("") { (name, size) -> "$size\t$name\n" }.toByteArray()
+                    val pipe = ParcelFileDescriptor.createPipe()
+                    Thread({
+                        try {
+                            ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(listing) }
+                        } catch (e: IOException) {
+                            Log.w(TAG, "files: $e")
+                        }
+                    }, "szfriends-files").start()
+                    reply.writeNoException()
+                    reply.writeBundle(keys)
+                    reply.writeDescriptor(pipe[0])
+                    secrets.values.forEach { it.fill(0) }
+                }
+                c.FILE -> {
+                    val slot = data.readString().orEmpty()
+                    val file = Account.file(context, slot, data.readString().orEmpty())
+                        ?: throw IOException("no such file")
+                    reply.writeNoException()
+                    reply.writeDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY))
                 }
                 c.OPEN -> {
                     val file = inFriends(data.readString().orEmpty())
@@ -226,6 +255,8 @@ class HomeService : Service() {
     object Presence {
         private val guests = HashMap<IBinder, Boolean>()
         private val callbacks = LinkedHashSet<IBinder>()
+        /** The callbacks of apps from another developer (ADR 0031): they start HomeActivity through this. */
+        private val pending = HashMap<IBinder, android.app.PendingIntent>()
         private var self = false
         private var reported: Boolean? = null
 
@@ -251,13 +282,15 @@ class HomeService : Service() {
             report()
         }
 
-        internal fun callback(token: IBinder) {
+        internal fun callback(token: IBinder, activity: android.app.PendingIntent? = null) {
             synchronized(this) {
+                if (activity != null) pending[token] = activity
                 if (!callbacks.add(token)) return
                 try {
-                    token.linkToDeath({ synchronized(this) { callbacks.remove(token) } }, 0)
+                    token.linkToDeath({ synchronized(this) { callbacks.remove(token); pending.remove(token) } }, 0)
                 } catch (e: Exception) {
                     callbacks.remove(token)
+                    pending.remove(token)
                 }
             }
         }
@@ -269,12 +302,18 @@ class HomeService : Service() {
         /** A guest is in front now, and was asked to open HomeActivity. */
         @JvmStatic
         fun askForActivity(): Boolean {
-            val targets = synchronized(this) { if (guests.values.any { it }) callbacks.toList() else emptyList() }
+            val targets = synchronized(this) {
+                if (guests.values.any { it }) callbacks.map { it to pending[it] } else emptyList()
+            }
             var asked = false
-            for (target in targets) {
+            for ((target, activity) in targets) {
                 val data = Parcel.obtain()
                 try {
                     data.writeInterfaceToken(app.shenzhen.friends.home.Calls.CALLBACK_DESCRIPTOR)
+                    if (activity != null) {
+                        data.writeInt(1)
+                        android.app.PendingIntent.writePendingIntentOrNullToParcel(activity, data)
+                    }
                     target.transact(app.shenzhen.friends.home.Calls.START_ACTIVITY, data, null, IBinder.FLAG_ONEWAY)
                     asked = true
                 } catch (e: Exception) {
